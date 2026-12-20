@@ -28,6 +28,7 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.leeygoo.searchingmaps.MainActivity
 import com.leeygoo.searchingmaps.R
+import com.leeygoo.searchingmaps.ocr.ImageSimilarity
 import com.leeygoo.searchingmaps.ocr.OcrOutcome
 import com.leeygoo.searchingmaps.ocr.OcrProcessor
 import java.text.SimpleDateFormat
@@ -39,6 +40,9 @@ object CaptureState {
     var isRunning: Boolean = false
 
     @Volatile
+    var isAutoScanning: Boolean = false
+
+    @Volatile
     var targetKeyword: String = ""
 
     @Volatile
@@ -46,6 +50,33 @@ object CaptureState {
 
     @Volatile
     var useBrightTextFilter: Boolean = false
+
+    @Volatile
+    var stopOnMatch: Boolean = true
+
+    @Volatile
+    var similarityThreshold: Double = 95.0
+
+    @Volatile
+    var settleDelayMs: Long = 900L
+
+    @Volatile
+    var maxSwipes: Int = 60
+
+    @Volatile
+    var maxRows: Int = 10
+
+    @Volatile
+    var scanRow: Int = 0
+
+    @Volatile
+    var scanSwipeCount: Int = 0
+
+    @Volatile
+    var scanDirectionLabel: String = ""
+
+    @Volatile
+    var lastAutoScanSummary: String = ""
 
     @Volatile
     var lastBitmap: Bitmap? = null
@@ -102,7 +133,7 @@ object CaptureState {
                 currentListener.invoke(logMessage, updatePreview)
             } else if (!logMessage.isNullOrEmpty()) {
                 pendingLogs.addLast(logMessage)
-                while (pendingLogs.size > 40) {
+                while (pendingLogs.size > 60) {
                     pendingLogs.removeFirst()
                 }
             }
@@ -116,6 +147,10 @@ class ScreenCaptureService : Service() {
         const val ACTION_START = "com.leeygoo.searchingmaps.action.START_CAPTURE"
         const val ACTION_CAPTURE_NOW = "com.leeygoo.searchingmaps.action.CAPTURE_NOW"
         const val ACTION_CAPTURE_DELAYED = "com.leeygoo.searchingmaps.action.CAPTURE_DELAYED"
+        const val ACTION_START_AUTOSCAN_NOW = "com.leeygoo.searchingmaps.action.START_AUTOSCAN_NOW"
+        const val ACTION_START_AUTOSCAN_DELAYED = "com.leeygoo.searchingmaps.action.START_AUTOSCAN_DELAYED"
+        const val ACTION_STOP_AUTOSCAN = "com.leeygoo.searchingmaps.action.STOP_AUTOSCAN"
+        const val ACTION_SWIPE_TEST_DELAYED = "com.leeygoo.searchingmaps.action.SWIPE_TEST_DELAYED"
         const val ACTION_STOP = "com.leeygoo.searchingmaps.action.STOP_CAPTURE"
 
         const val EXTRA_RESULT_CODE = "extra_result_code"
@@ -125,10 +160,21 @@ class ScreenCaptureService : Service() {
         private const val MATCH_CHANNEL_ID = "keyword_match_channel"
         private const val CAPTURE_NOTIFICATION_ID = 1001
         private const val MATCH_NOTIFICATION_ID = 2001
-        private const val DELAYED_CAPTURE_MS = 3000L
+
+        private const val DELAYED_START_MS = 3000L
         private const val RESIZE_SETTLE_MS = 250L
         private const val MAX_RETRY_COUNT = 12
+        private const val AUTO_RETRY_AFTER_SWIPE = 5
         private const val RETRY_INTERVAL_MS = 150L
+
+        private const val SWIPE_DURATION_MS = 500L
+        private const val EDGE_CONFIRM_COUNT = 2
+        private const val MAX_GESTURE_FAILS = 2
+
+        private const val H_START_RATIO = 0.74f
+        private const val H_END_RATIO = 0.26f
+        private const val V_START_RATIO = 0.68f
+        private const val V_END_RATIO = 0.32f
     }
 
     private var mediaProjection: MediaProjection? = null
@@ -149,8 +195,17 @@ class ScreenCaptureService : Service() {
     private var isProcessing = false
     private var isForegroundStarted = false
 
+    @Volatile
+    private var scanSessionId = 0
+    private var prevSignature: IntArray? = null
+    private var horizontalDir = 1
+    private var movingVertically = false
+    private var unchangedStreak = 0
+    private var gestureFailStreak = 0
+
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
+            stopAutoScanInternal("시스템 화면 공유 중단", showToastMsg = false)
             CaptureState.emit("시스템에서 화면 공유가 중단되어 캡처 서비스를 종료합니다.")
             stopCaptureAndSelf()
         }
@@ -170,9 +225,14 @@ class ScreenCaptureService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action ?: ACTION_START) {
             ACTION_START -> handleStart(intent)
-            ACTION_CAPTURE_NOW -> scheduleCapture(0L)
-            ACTION_CAPTURE_DELAYED -> scheduleCapture(DELAYED_CAPTURE_MS)
+            ACTION_CAPTURE_NOW -> scheduleSingleCapture(0L)
+            ACTION_CAPTURE_DELAYED -> scheduleSingleCapture(DELAYED_START_MS)
+            ACTION_START_AUTOSCAN_NOW -> scheduleAutoScan(0L)
+            ACTION_START_AUTOSCAN_DELAYED -> scheduleAutoScan(DELAYED_START_MS)
+            ACTION_STOP_AUTOSCAN -> stopAutoScanInternal("사용자 요청으로 중지됨", showToastMsg = true)
+            ACTION_SWIPE_TEST_DELAYED -> scheduleSwipeTest(DELAYED_START_MS)
             ACTION_STOP -> {
+                stopAutoScanInternal("서비스 종료", showToastMsg = false)
                 CaptureState.emit("화면 캡처·OCR 서비스를 중지했습니다.")
                 stopCaptureAndSelf()
             }
@@ -202,7 +262,7 @@ class ScreenCaptureService : Service() {
         }
 
         try {
-            val notification = buildCaptureNotification(getString(R.string.notif_text_ready))
+            val notification = buildCaptureNotification(getString(R.string.notif_text_ready), scanning = false)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     CAPTURE_NOTIFICATION_ID,
@@ -227,7 +287,7 @@ class ScreenCaptureService : Service() {
 
             setupVirtualDisplay(projection)
             CaptureState.isRunning = true
-            CaptureState.emit("캡처·OCR 서비스 연결 완료! 키워드 입력 후 [3초 뒤 OCR] 또는 상단 알림 [지금 OCR]을 눌러 보세요.")
+            CaptureState.emit("캡처·OCR·자동 탐색 서비스 연결 완료! 키워드 입력 후 [3초 뒤 자동 탐색]을 눌러 보세요.")
         } catch (t: Throwable) {
             CaptureState.emit("캡처 서비스 시작 오류: ${t::class.java.simpleName} - ${t.message}")
             stopCaptureAndSelf()
@@ -280,6 +340,7 @@ class ScreenCaptureService : Service() {
             displayHeight = safeH
             displayDensity = density
             oldReader?.close()
+            prevSignature = null
             CaptureState.emit("화면 회전 감지: 캡처 해상도를 ${safeW}×${safeH}로 자동 조정했습니다.")
             true
         } catch (t: Throwable) {
@@ -288,9 +349,39 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    private fun scheduleCapture(delayMs: Long) {
+    private fun scheduleSwipeTest(delayMs: Long) {
+        val handler = captureHandler ?: return
+        val acc = MapAccessibilityService.instance
+        if (acc == null) {
+            CaptureState.emit("접근성 서비스가 연결되어 있지 않습니다. 설정 > 접근성 > 지도 키워드 탐색기를 껐다 다시 켜 주세요.")
+            showToast("접근성 서비스 재연결이 필요합니다.")
+            return
+        }
+        CaptureState.emit("3초 뒤 화면을 우측으로 1회 스와이프(손가락 우→좌)합니다. 게임 지도로 이동해 보세요.")
+        handler.postDelayed({
+            val (w, h, _) = getScreenMetrics()
+            val startX = w * H_START_RATIO
+            val endX = w * H_END_RATIO
+            val y = h * 0.50f
+            acc.performSwipe(startX, y, endX, y, SWIPE_DURATION_MS) { success ->
+                if (success) {
+                    CaptureState.emit("1회 스와이프 테스트 완료 (${w}×${h}, X: ${startX.toInt()}→${endX.toInt()})")
+                    showToast("1회 스와이프 완료")
+                } else {
+                    CaptureState.emit("1회 스와이프 실패 또는 취소됨 (화면 보호/팝업 여부 확인)")
+                    showToast("스와이프 실패")
+                }
+            }
+        }, delayMs)
+    }
+
+    private fun scheduleSingleCapture(delayMs: Long) {
         if (!CaptureState.isRunning || imageReader == null) {
             CaptureState.emit("먼저 2번 [캡처 연결] 버튼으로 서비스를 시작해 주세요.")
+            return
+        }
+        if (CaptureState.isAutoScanning) {
+            CaptureState.emit("자동 탐색 중에는 먼저 [탐색 중지]를 눌러 주세요.")
             return
         }
         val handler = captureHandler ?: return
@@ -303,21 +394,108 @@ class ScreenCaptureService : Service() {
         val keyword = CaptureState.targetKeyword.trim()
         if (delayMs > 0L) {
             val label = if (keyword.length >= 2) "'$keyword' 검색" else "전체 글자 인식"
-            CaptureState.emit("3초 뒤 화면을 캡처해 OCR($label)을 실행합니다. 게임 화면으로 전환해 보세요.")
+            CaptureState.emit("3초 뒤 단일 화면 OCR($label)을 실행합니다. 게임 화면으로 전환해 보세요.")
         } else {
-            CaptureState.emit("현재 화면 캡처 및 한국어 OCR을 시작합니다.")
+            CaptureState.emit("현재 화면 단일 캡처 및 한국어 OCR을 시작합니다.")
         }
 
         handler.postDelayed({
             if (ensureDisplayMatchesOrientation()) {
-                handler.postDelayed({ tryCaptureAndRunOcr(attempt = 0) }, RESIZE_SETTLE_MS)
+                handler.postDelayed({ tryCaptureSingleOcr(attempt = 0) }, RESIZE_SETTLE_MS)
             } else {
-                tryCaptureAndRunOcr(attempt = 0)
+                tryCaptureSingleOcr(attempt = 0)
             }
         }, delayMs)
     }
 
-    private fun tryCaptureAndRunOcr(attempt: Int) {
+    private fun scheduleAutoScan(delayMs: Long) {
+        if (!CaptureState.isRunning || imageReader == null) {
+            CaptureState.emit("먼저 2번 [캡처 연결] 버튼으로 화면 공유를 연결해 주세요.")
+            showToast("먼저 [캡처 연결]을 눌러 주세요.")
+            return
+        }
+        val keyword = CaptureState.targetKeyword.trim()
+        if (keyword.length < 2) {
+            CaptureState.emit("자동 탐색을 시작하려면 2글자 이상 키워드를 입력해 주세요.")
+            showToast("키워드를 2글자 이상 입력하세요.")
+            return
+        }
+        if (MapAccessibilityService.instance == null) {
+            CaptureState.emit("접근성 서비스가 연결되어 있지 않습니다. 설정 > 접근성 > 지도 키워드 탐색기를 껐다 다시 켜 주세요.")
+            showToast("접근성 서비스 재연결이 필요합니다.")
+            return
+        }
+        if (CaptureState.isAutoScanning) {
+            CaptureState.emit("이미 자동 탐색이 실행 중입니다.")
+            return
+        }
+        val handler = captureHandler ?: return
+
+        val mySession = ++scanSessionId
+        CaptureState.isAutoScanning = true
+        CaptureState.scanRow = 1
+        CaptureState.scanSwipeCount = 0
+        CaptureState.scanDirectionLabel = "우측"
+        prevSignature = null
+        horizontalDir = 1
+        movingVertically = false
+        unchangedStreak = 0
+        gestureFailStreak = 0
+        isProcessing = false
+
+        val guide = if (delayMs > 0L) {
+            "3초 뒤 '${keyword}' 자동 탐색을 시작합니다! 지금 게임 지도 화면으로 전환하세요."
+        } else {
+            "'${keyword}' 자동 탐색을 바로 시작합니다!"
+        }
+        CaptureState.emit(guide, updatePreview = true)
+        showToast(if (delayMs > 0L) "3초 뒤 자동 탐색 시작!" else "자동 탐색 시작!")
+        updateCaptureNotification(
+            getString(R.string.notif_text_autoscan, keyword, "시작 준비 중"),
+            scanning = true
+        )
+
+        handler.postDelayed({
+            if (!isSessionActive(mySession)) return@postDelayed
+            if (ensureDisplayMatchesOrientation()) {
+                handler.postDelayed({ captureAutoScanFrame(mySession, attempt = 0, afterSwipe = false) }, RESIZE_SETTLE_MS)
+            } else {
+                captureAutoScanFrame(mySession, attempt = 0, afterSwipe = false)
+            }
+        }, delayMs)
+    }
+
+    private fun isSessionActive(sessionId: Int): Boolean {
+        return CaptureState.isRunning && CaptureState.isAutoScanning && sessionId == scanSessionId
+    }
+
+    private fun stopAutoScanInternal(reason: String, showToastMsg: Boolean) {
+        val wasScanning = CaptureState.isAutoScanning
+        scanSessionId++
+        CaptureState.isAutoScanning = false
+        isProcessing = false
+        prevSignature = null
+        movingVertically = false
+        unchangedStreak = 0
+        gestureFailStreak = 0
+
+        if (wasScanning) {
+            val timestamp = timeFormat.format(Date())
+            CaptureState.lastAutoScanSummary = "$reason (${CaptureState.scanRow}행 · ${CaptureState.scanSwipeCount}회 · $timestamp)"
+            CaptureState.emit("자동 탐색 종료: ${CaptureState.lastAutoScanSummary}", updatePreview = true)
+            if (CaptureState.isRunning) {
+                updateCaptureNotification(
+                    "탐색 종료: $reason ($timestamp)",
+                    scanning = false
+                )
+            }
+            if (showToastMsg) {
+                showToast("자동 탐색 중지: $reason")
+            }
+        }
+    }
+
+    private fun tryCaptureSingleOcr(attempt: Int) {
         val reader = imageReader
         val handler = captureHandler
         if (!CaptureState.isRunning || reader == null || handler == null) {
@@ -325,20 +503,279 @@ class ScreenCaptureService : Service() {
             return
         }
 
-        var image: Image? = null
-        var fullBitmap: Bitmap? = null
-        try {
-            image = reader.acquireLatestImage()
-            if (image == null) {
-                if (attempt < MAX_RETRY_COUNT) {
-                    handler.postDelayed({ tryCaptureAndRunOcr(attempt + 1) }, RETRY_INTERVAL_MS)
-                } else {
-                    isProcessing = false
-                    CaptureState.emit("새 화면 프레임을 가져오지 못했습니다. 화면을 살짝 움직인 뒤 다시 시도해 주세요.")
-                }
+        val captured = acquireBitmap(reader)
+        if (captured == null) {
+            if (attempt < MAX_RETRY_COUNT) {
+                handler.postDelayed({ tryCaptureSingleOcr(attempt + 1) }, RETRY_INTERVAL_MS)
+            } else {
+                isProcessing = false
+                CaptureState.emit("새 화면 프레임을 가져오지 못했습니다. 화면을 살짝 움직인 뒤 다시 시도해 주세요.")
+            }
+            return
+        }
+
+        val origWidth = captured.width
+        val origHeight = captured.height
+        val keyword = CaptureState.targetKeyword.trim()
+
+        ocrProcessor.recognize(
+            source = captured,
+            keyword = keyword,
+            ignoreWhitespace = CaptureState.ignoreWhitespace,
+            useBrightTextFilter = CaptureState.useBrightTextFilter,
+            onSuccess = { outcome ->
+                handleOcrSuccess(origWidth, origHeight, outcome, fromAutoScan = false)
+                recycleSafely(captured)
+            },
+            onFailure = { error ->
+                isProcessing = false
+                recycleSafely(captured)
+                CaptureState.emit("OCR 인식 오류: ${error::class.java.simpleName} - ${error.message}")
+            }
+        )
+    }
+
+    private fun captureAutoScanFrame(sessionId: Int, attempt: Int, afterSwipe: Boolean) {
+        if (!isSessionActive(sessionId)) return
+        val reader = imageReader
+        val handler = captureHandler
+        if (reader == null || handler == null) {
+            stopAutoScanInternal("캡처 장치 없음", showToastMsg = true)
+            return
+        }
+
+        val captured = acquireBitmap(reader)
+        if (captured == null) {
+            val maxTry = if (afterSwipe) AUTO_RETRY_AFTER_SWIPE else MAX_RETRY_COUNT
+            if (attempt < maxTry) {
+                handler.postDelayed({ captureAutoScanFrame(sessionId, attempt + 1, afterSwipe) }, RETRY_INTERVAL_MS)
+            } else if (afterSwipe && prevSignature != null) {
+                CaptureState.emit("스와이프 후 새 프레임 없음 — 화면 변화 없음(유사도 100%)으로 처리합니다.")
+                handleUnchangedScreen(sessionId, 100.0)
+            } else {
+                stopAutoScanInternal("초기 화면 캡처 실패", showToastMsg = true)
+            }
+            return
+        }
+
+        val currSig = try {
+            ImageSimilarity.computeSignature(captured)
+        } catch (t: Throwable) {
+            recycleSafely(captured)
+            stopAutoScanInternal("유사도 계산 오류: ${t.message}", showToastMsg = true)
+            return
+        }
+
+        val previous = prevSignature
+        if (previous != null) {
+            val sim = ImageSimilarity.similarityPercent(previous, currSig)
+            val threshold = CaptureState.similarityThreshold
+            if (sim >= threshold) {
+                recycleSafely(captured)
+                handleUnchangedScreen(sessionId, sim)
                 return
             }
 
+            prevSignature = currSig
+            unchangedStreak = 0
+            if (movingVertically) {
+                movingVertically = false
+                horizontalDir = -horizontalDir
+                CaptureState.scanRow += 1
+                CaptureState.scanDirectionLabel = if (horizontalDir > 0) "우측" else "좌측"
+                CaptureState.emit(
+                    String.format(
+                        Locale.getDefault(),
+                        "다음 행(%d행) 이동 완료 (유사도 %.1f%%) — 방향 전환: %s",
+                        CaptureState.scanRow,
+                        sim,
+                        CaptureState.scanDirectionLabel
+                    )
+                )
+            } else {
+                CaptureState.emit(
+                    String.format(
+                        Locale.getDefault(),
+                        "이동 확인 (유사도 %.1f%%) — OCR 분석 중",
+                        sim
+                    )
+                )
+            }
+        } else {
+            prevSignature = currSig
+            CaptureState.emit("시작 화면(1행) 캡처 완료 — OCR 분석 중")
+        }
+
+        val origWidth = captured.width
+        val origHeight = captured.height
+        val keyword = CaptureState.targetKeyword.trim()
+        isProcessing = true
+
+        ocrProcessor.recognize(
+            source = captured,
+            keyword = keyword,
+            ignoreWhitespace = CaptureState.ignoreWhitespace,
+            useBrightTextFilter = CaptureState.useBrightTextFilter,
+            onSuccess = { outcome ->
+                val h = captureHandler
+                if (h == null) {
+                    isProcessing = false
+                    recycleSafely(captured)
+                    return@recognize
+                }
+                h.post {
+                    if (!isSessionActive(sessionId)) {
+                        isProcessing = false
+                        recycleSafely(captured)
+                        return@post
+                    }
+                    handleOcrSuccess(origWidth, origHeight, outcome, fromAutoScan = true)
+                    recycleSafely(captured)
+
+                    if (CaptureState.stopOnMatch && outcome.keyword.length >= 2 && outcome.matches.isNotEmpty()) {
+                        stopAutoScanInternal("키워드 '${outcome.keyword}' 발견!", showToastMsg = true)
+                        return@post
+                    }
+                    dispatchNextAutoSwipe(sessionId)
+                }
+            },
+            onFailure = { error ->
+                val h = captureHandler
+                if (h == null) {
+                    isProcessing = false
+                    recycleSafely(captured)
+                    return@recognize
+                }
+                h.post {
+                    isProcessing = false
+                    recycleSafely(captured)
+                    if (!isSessionActive(sessionId)) return@post
+                    CaptureState.emit("OCR 오류 (계속 진행): ${error::class.java.simpleName} - ${error.message}")
+                    dispatchNextAutoSwipe(sessionId)
+                }
+            }
+        )
+    }
+
+    private fun handleUnchangedScreen(sessionId: Int, similarity: Double) {
+        if (!isSessionActive(sessionId)) return
+        unchangedStreak += 1
+        val formattedSim = String.format(Locale.getDefault(), "%.1f%%", similarity)
+
+        if (unchangedStreak < EDGE_CONFIRM_COUNT) {
+            CaptureState.emit("화면 정지 의심 (유사도 $formattedSim, $unchangedStreak/$EDGE_CONFIRM_COUNT) — 1회 재확인")
+            dispatchNextAutoSwipe(sessionId)
+            return
+        }
+
+        unchangedStreak = 0
+        if (movingVertically) {
+            stopAutoScanInternal("맵 하단 끝 감지 완료", showToastMsg = true)
+        } else {
+            if (CaptureState.scanRow >= CaptureState.maxRows) {
+                stopAutoScanInternal("최대 탐색 행(${CaptureState.maxRows}행) 도달", showToastMsg = true)
+                return
+            }
+            movingVertically = true
+            CaptureState.scanDirectionLabel = "아래 행 이동"
+            CaptureState.emit("수평 끝 확인 (유사도 $formattedSim) — 아래 행으로 이동합니다.")
+            dispatchNextAutoSwipe(sessionId)
+        }
+    }
+
+    private fun dispatchNextAutoSwipe(sessionId: Int) {
+        if (!isSessionActive(sessionId)) return
+        val handler = captureHandler ?: return
+
+        if (CaptureState.scanSwipeCount >= CaptureState.maxSwipes) {
+            stopAutoScanInternal("최대 이동 횟수(${CaptureState.maxSwipes}회) 도달", showToastMsg = true)
+            return
+        }
+
+        val acc = MapAccessibilityService.instance
+        if (acc == null) {
+            stopAutoScanInternal("접근성 서비스 연결 끊김", showToastMsg = true)
+            return
+        }
+
+        if (ensureDisplayMatchesOrientation()) {
+            handler.postDelayed({ dispatchNextAutoSwipe(sessionId) }, RESIZE_SETTLE_MS)
+            return
+        }
+
+        val (w, h, _) = getScreenMetrics()
+        val startX: Float
+        val endX: Float
+        val startY: Float
+        val endY: Float
+        val dirLabel: String
+
+        if (movingVertically) {
+            startX = w * 0.50f
+            endX = w * 0.50f
+            startY = h * V_START_RATIO
+            endY = h * V_END_RATIO
+            dirLabel = "하단 이동"
+        } else if (horizontalDir > 0) {
+            startX = w * H_START_RATIO
+            endX = w * H_END_RATIO
+            startY = h * 0.50f
+            endY = h * 0.50f
+            dirLabel = "우측"
+        } else {
+            startX = w * H_END_RATIO
+            endX = w * H_START_RATIO
+            startY = h * 0.50f
+            endY = h * 0.50f
+            dirLabel = "좌측"
+        }
+
+        CaptureState.scanSwipeCount += 1
+        CaptureState.scanDirectionLabel = dirLabel
+        updateCaptureNotification(
+            getString(R.string.notif_text_autoscan, CaptureState.targetKeyword, dirLabel),
+            scanning = true
+        )
+        CaptureState.emit(updatePreview = false)
+
+        drainStaleFrames()
+
+        acc.performSwipe(startX, startY, endX, endY, SWIPE_DURATION_MS) { success ->
+            if (!isSessionActive(sessionId)) return@performSwipe
+            if (!success) {
+                gestureFailStreak += 1
+                if (gestureFailStreak >= MAX_GESTURE_FAILS) {
+                    stopAutoScanInternal("스와이프 제스처 연속 실패", showToastMsg = true)
+                    return@performSwipe
+                }
+                CaptureState.emit("스와이프 취소/실패 ($gestureFailStreak/$MAX_GESTURE_FAILS) — 재시도합니다.")
+            } else {
+                gestureFailStreak = 0
+            }
+
+            handler.postDelayed(
+                { captureAutoScanFrame(sessionId, attempt = 0, afterSwipe = true) },
+                CaptureState.settleDelayMs
+            )
+        }
+    }
+
+    private fun drainStaleFrames() {
+        val reader = imageReader ?: return
+        try {
+            var img = reader.acquireLatestImage()
+            while (img != null) {
+                img.close()
+                img = reader.acquireLatestImage()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun acquireBitmap(reader: ImageReader): Bitmap? {
+        var image: Image? = null
+        return try {
+            image = reader.acquireLatestImage() ?: return null
             val origWidth = image.width
             val origHeight = image.height
             val plane = image.planes[0]
@@ -352,7 +789,7 @@ class ScreenCaptureService : Service() {
             val rawBitmap = Bitmap.createBitmap(bitmapWidth, origHeight, Bitmap.Config.ARGB_8888)
             rawBitmap.copyPixelsFromBuffer(buffer)
 
-            fullBitmap = if (bitmapWidth != origWidth) {
+            if (bitmapWidth != origWidth) {
                 val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, origWidth, origHeight)
                 rawBitmap.recycle()
                 cropped
@@ -360,39 +797,28 @@ class ScreenCaptureService : Service() {
                 rawBitmap
             }
         } catch (t: Throwable) {
-            isProcessing = false
             CaptureState.emit("캡처 처리 오류: ${t::class.java.simpleName} - ${t.message}")
-            return
+            null
         } finally {
             image?.close()
         }
-
-        val captured = fullBitmap ?: run {
-            isProcessing = false
-            return
-        }
-        val origWidth = captured.width
-        val origHeight = captured.height
-        val keyword = CaptureState.targetKeyword.trim()
-        val ignoreWhitespace = CaptureState.ignoreWhitespace
-        val useBrightFilter = CaptureState.useBrightTextFilter
-
-        ocrProcessor.recognize(
-            source = captured,
-            keyword = keyword,
-            ignoreWhitespace = ignoreWhitespace,
-            useBrightTextFilter = useBrightFilter,
-            onSuccess = { outcome ->
-                handleOcrSuccess(origWidth, origHeight, outcome)
-            },
-            onFailure = { error ->
-                isProcessing = false
-                CaptureState.emit("OCR 인식 오류: ${error::class.java.simpleName} - ${error.message}")
-            }
-        )
     }
 
-    private fun handleOcrSuccess(origWidth: Int, origHeight: Int, outcome: OcrOutcome) {
+    private fun recycleSafely(bitmap: Bitmap?) {
+        if (bitmap != null && !bitmap.isRecycled) {
+            try {
+                bitmap.recycle()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun handleOcrSuccess(
+        origWidth: Int,
+        origHeight: Int,
+        outcome: OcrOutcome,
+        fromAutoScan: Boolean
+    ) {
         val timestamp = timeFormat.format(Date())
         CaptureState.lastBitmap = outcome.annotatedPreview
         CaptureState.lastWidth = origWidth
@@ -411,9 +837,12 @@ class ScreenCaptureService : Service() {
         if (outcome.keyword.length >= 2) {
             if (outcome.matches.isNotEmpty()) {
                 val sampleLine = outcome.matches.first().text
-                updateCaptureNotification(
-                    getString(R.string.notif_text_done_match, outcome.keyword, outcome.matches.size, timestamp)
-                )
+                if (!fromAutoScan) {
+                    updateCaptureNotification(
+                        getString(R.string.notif_text_done_match, outcome.keyword, outcome.matches.size, timestamp),
+                        scanning = false
+                    )
+                }
                 showMatchAlertNotification(outcome.keyword, outcome.matches.size, sampleLine, timestamp)
                 CaptureState.emit(
                     logMessage = "키워드 발견! '${outcome.keyword}' ${outcome.matches.size}건 (총 ${outcome.lines.size}줄, ${outcome.elapsedMs}ms, $filterLabel)",
@@ -421,22 +850,30 @@ class ScreenCaptureService : Service() {
                 )
                 showToast("키워드 발견: '${outcome.keyword}' (${outcome.matches.size}건)")
             } else {
-                updateCaptureNotification(
-                    getString(R.string.notif_text_done_miss, outcome.keyword, outcome.lines.size, timestamp)
-                )
+                if (!fromAutoScan) {
+                    updateCaptureNotification(
+                        getString(R.string.notif_text_done_miss, outcome.keyword, outcome.lines.size, timestamp),
+                        scanning = false
+                    )
+                    showToast("미발견: '${outcome.keyword}' 없음 (${outcome.lines.size}줄)")
+                }
                 CaptureState.emit(
                     logMessage = "미발견: '${outcome.keyword}' 없음 (총 ${outcome.lines.size}줄, ${outcome.elapsedMs}ms, $filterLabel)",
                     updatePreview = true
                 )
-                showToast("미발견: '${outcome.keyword}' 없음 (${outcome.lines.size}줄)")
             }
         } else {
-            updateCaptureNotification(getString(R.string.notif_text_done_scan, outcome.lines.size, timestamp))
+            if (!fromAutoScan) {
+                updateCaptureNotification(
+                    getString(R.string.notif_text_done_scan, outcome.lines.size, timestamp),
+                    scanning = false
+                )
+                showToast("OCR 완료: ${outcome.lines.size}줄 인식됨")
+            }
             CaptureState.emit(
                 logMessage = "전체 OCR 완료: ${outcome.lines.size}줄 인식 (키워드 2글자 미만, ${outcome.elapsedMs}ms, $filterLabel)",
                 updatePreview = true
             )
-            showToast("OCR 완료: ${outcome.lines.size}줄 인식됨")
         }
     }
 
@@ -490,7 +927,7 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    private fun buildCaptureNotification(contentText: String): Notification {
+    private fun buildCaptureNotification(contentText: String, scanning: Boolean): Notification {
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -501,41 +938,77 @@ class ScreenCaptureService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val ocrIntent = Intent(this, ScreenCaptureService::class.java).apply {
-            action = ACTION_CAPTURE_NOW
-        }
-        val ocrPendingIntent = PendingIntent.getService(
-            this,
-            1,
-            ocrIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val stopIntent = Intent(this, ScreenCaptureService::class.java).apply {
+        val stopServiceIntent = Intent(this, ScreenCaptureService::class.java).apply {
             action = ACTION_STOP
         }
-        val stopPendingIntent = PendingIntent.getService(
+        val stopServicePendingIntent = PendingIntent.getService(
             this,
             2,
-            stopIntent,
+            stopServiceIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        return NotificationCompat.Builder(this, CAPTURE_CHANNEL_ID)
+        val title = if (scanning) {
+            getString(
+                R.string.notif_title_autoscan,
+                CaptureState.scanRow,
+                CaptureState.scanSwipeCount,
+                CaptureState.maxSwipes
+            )
+        } else {
+            getString(R.string.notif_title_capturing)
+        }
+
+        val builder = NotificationCompat.Builder(this, CAPTURE_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setContentTitle(getString(R.string.notif_title_capturing))
+            .setContentTitle(title)
             .setContentText(contentText)
             .setContentIntent(openAppPendingIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .addAction(0, getString(R.string.notif_action_ocr), ocrPendingIntent)
-            .addAction(0, getString(R.string.notif_action_stop), stopPendingIntent)
-            .build()
+
+        if (scanning) {
+            val stopScanIntent = Intent(this, ScreenCaptureService::class.java).apply {
+                action = ACTION_STOP_AUTOSCAN
+            }
+            val stopScanPendingIntent = PendingIntent.getService(
+                this,
+                3,
+                stopScanIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(0, getString(R.string.notif_action_stop_scan), stopScanPendingIntent)
+            builder.addAction(0, getString(R.string.notif_action_stop), stopServicePendingIntent)
+        } else {
+            val autoScanIntent = Intent(this, ScreenCaptureService::class.java).apply {
+                action = ACTION_START_AUTOSCAN_NOW
+            }
+            val autoScanPendingIntent = PendingIntent.getService(
+                this,
+                4,
+                autoScanIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val ocrIntent = Intent(this, ScreenCaptureService::class.java).apply {
+                action = ACTION_CAPTURE_NOW
+            }
+            val ocrPendingIntent = PendingIntent.getService(
+                this,
+                1,
+                ocrIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(0, getString(R.string.notif_action_autoscan), autoScanPendingIntent)
+            builder.addAction(0, getString(R.string.notif_action_ocr), ocrPendingIntent)
+            builder.addAction(0, getString(R.string.notif_action_stop), stopServicePendingIntent)
+        }
+
+        return builder.build()
     }
 
-    private fun updateCaptureNotification(contentText: String) {
+    private fun updateCaptureNotification(contentText: String, scanning: Boolean) {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.notify(CAPTURE_NOTIFICATION_ID, buildCaptureNotification(contentText))
+        manager.notify(CAPTURE_NOTIFICATION_ID, buildCaptureNotification(contentText, scanning))
     }
 
     private fun showMatchAlertNotification(
@@ -575,7 +1048,10 @@ class ScreenCaptureService : Service() {
 
     private fun cleanupProjection() {
         CaptureState.isRunning = false
+        CaptureState.isAutoScanning = false
+        scanSessionId++
         isProcessing = false
+        prevSignature = null
 
         val mp = mediaProjection
         val vd = virtualDisplay
