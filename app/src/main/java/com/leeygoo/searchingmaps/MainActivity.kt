@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.View
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -24,6 +25,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.widget.doAfterTextChanged
 import com.leeygoo.searchingmaps.service.CaptureState
 import com.leeygoo.searchingmaps.service.MapAccessibilityService
 import com.leeygoo.searchingmaps.service.ScreenCaptureService
@@ -35,11 +37,22 @@ import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        private const val PREFS_NAME = "lyg_map_prefs"
+        private const val KEY_KEYWORD = "target_keyword"
+        private const val KEY_IGNORE_WHITESPACE = "ignore_whitespace"
+        private const val KEY_BRIGHT_FILTER = "bright_text_filter"
+    }
+
     private lateinit var etKeyword: EditText
+    private lateinit var cbIgnoreWhitespace: CheckBox
+    private lateinit var cbBrightTextFilter: CheckBox
     private lateinit var tvStatusSummary: TextView
     private lateinit var tvNotificationStatus: TextView
     private lateinit var tvCaptureStatus: TextView
     private lateinit var tvAccessibilityStatus: TextView
+    private lateinit var tvOcrResult: TextView
+    private lateinit var tvOcrText: TextView
     private lateinit var tvCaptureInfo: TextView
     private lateinit var ivCapturePreview: ImageView
     private lateinit var tvLog: TextView
@@ -84,8 +97,9 @@ class MainActivity : AppCompatActivity() {
         try {
             setContentView(R.layout.activity_main)
             bindViews()
+            restoreSettings()
             setupListeners()
-            appendLog("2단계 앱이 실행되었습니다. [캡처 연결] 후 캡처 테스트를 진행해 보세요.")
+            appendLog("3단계 앱이 실행되었습니다. 키워드 입력 후 [캡처 연결] → [3초 뒤 OCR]을 테스트해 보세요.")
             refreshPermissionStatus()
             refreshCapturePreview()
             isUiInitialized = true
@@ -116,6 +130,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        if (isUiInitialized) {
+            saveSettings()
+        }
         CaptureState.setListener(null)
         super.onPause()
     }
@@ -187,10 +204,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun bindViews() {
         etKeyword = findViewById(R.id.etKeyword)
+        cbIgnoreWhitespace = findViewById(R.id.cbIgnoreWhitespace)
+        cbBrightTextFilter = findViewById(R.id.cbBrightTextFilter)
         tvStatusSummary = findViewById(R.id.tvStatusSummary)
         tvNotificationStatus = findViewById(R.id.tvNotificationStatus)
         tvCaptureStatus = findViewById(R.id.tvCaptureStatus)
         tvAccessibilityStatus = findViewById(R.id.tvAccessibilityStatus)
+        tvOcrResult = findViewById(R.id.tvOcrResult)
+        tvOcrText = findViewById(R.id.tvOcrText)
         tvCaptureInfo = findViewById(R.id.tvCaptureInfo)
         ivCapturePreview = findViewById(R.id.ivCapturePreview)
         tvLog = findViewById(R.id.tvLog)
@@ -206,12 +227,58 @@ class MainActivity : AppCompatActivity() {
         btnStopCapture = findViewById(R.id.btnStopCapture)
     }
 
+    private fun restoreSettings() {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val savedKeyword = prefs.getString(KEY_KEYWORD, "").orEmpty()
+        val savedIgnoreWs = prefs.getBoolean(KEY_IGNORE_WHITESPACE, true)
+        val savedBright = prefs.getBoolean(KEY_BRIGHT_FILTER, false)
+
+        etKeyword.setText(savedKeyword)
+        cbIgnoreWhitespace.isChecked = savedIgnoreWs
+        cbBrightTextFilter.isChecked = savedBright
+
+        syncOptionsToState()
+    }
+
+    private fun saveSettings() {
+        syncOptionsToState()
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString(KEY_KEYWORD, CaptureState.targetKeyword)
+            .putBoolean(KEY_IGNORE_WHITESPACE, CaptureState.ignoreWhitespace)
+            .putBoolean(KEY_BRIGHT_FILTER, CaptureState.useBrightTextFilter)
+            .apply()
+    }
+
+    private fun syncOptionsToState() {
+        CaptureState.targetKeyword = etKeyword.text?.toString()?.trim().orEmpty()
+        CaptureState.ignoreWhitespace = cbIgnoreWhitespace.isChecked
+        CaptureState.useBrightTextFilter = cbBrightTextFilter.isChecked
+    }
+
     private fun setupListeners() {
+        etKeyword.doAfterTextChanged {
+            CaptureState.targetKeyword = it?.toString()?.trim().orEmpty()
+        }
+
+        cbIgnoreWhitespace.setOnCheckedChangeListener { _, isChecked ->
+            CaptureState.ignoreWhitespace = isChecked
+            saveSettings()
+            appendLog("공백 무시 옵션: ${if (isChecked) "켜짐" else "꺼짐"}")
+        }
+
+        cbBrightTextFilter.setOnCheckedChangeListener { _, isChecked ->
+            CaptureState.useBrightTextFilter = isChecked
+            saveSettings()
+            appendLog("밝은 글자 강조 전처리: ${if (isChecked) "켜짐" else "꺼짐"}")
+        }
+
         btnRequestNotification.setOnClickListener {
             requestNotificationPermission()
         }
 
         btnTestCapture.setOnClickListener {
+            saveSettings()
             requestMediaProjectionAndStart()
         }
 
@@ -227,17 +294,19 @@ class MainActivity : AppCompatActivity() {
             if (isSimulating) {
                 isSimulating = false
                 tvStatusSummary.text = getString(R.string.status_stopped)
-                appendLog("준비 점검 상태를 해제했습니다.")
+                appendLog("키워드 준비 상태를 해제했습니다.")
             } else {
-                appendLog("현재 실행 중인 준비 점검이 없습니다.")
+                appendLog("현재 적용된 준비 상태가 없습니다.")
             }
         }
 
         btnCaptureDelayed.setOnClickListener {
+            saveSettings()
             sendCaptureAction(ScreenCaptureService.ACTION_CAPTURE_DELAYED)
         }
 
         btnCaptureNow.setOnClickListener {
+            saveSettings()
             sendCaptureAction(ScreenCaptureService.ACTION_CAPTURE_NOW)
         }
 
@@ -264,7 +333,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun requestMediaProjectionAndStart() {
         if (CaptureState.isRunning) {
-            appendLog("화면 캡처 서비스가 이미 실행 중입니다. [3초 뒤 캡처] 또는 알림의 [지금 캡처]를 눌러 보세요.")
+            appendLog("화면 캡처 서비스가 이미 실행 중입니다. [3초 뒤 OCR] 또는 상단 알림 [지금 OCR]을 눌러 보세요.")
             return
         }
         try {
@@ -283,7 +352,7 @@ class MainActivity : AppCompatActivity() {
                 putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
             }
             ContextCompat.startForegroundService(this, serviceIntent)
-            appendLog("화면 캡처 권한 승인 완료! 포그라운드 서비스를 시작합니다.")
+            appendLog("화면 캡처 권한 승인 완료! 캡처·OCR 서비스를 시작합니다.")
         } catch (e: Exception) {
             appendLog("캡처 서비스 실행 실패: ${e.message}")
         }
@@ -300,7 +369,7 @@ class MainActivity : AppCompatActivity() {
             }
             startService(intent)
         } catch (e: Exception) {
-            appendLog("캡처 명령 전달 오류: ${e.message}")
+            appendLog("캡처·OCR 명령 전달 오류: ${e.message}")
         }
     }
 
@@ -314,7 +383,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun runStartValidation() {
-        val keyword = etKeyword.text.toString().trim()
+        saveSettings()
+        val keyword = CaptureState.targetKeyword
         if (keyword.length < 2) {
             tvStatusSummary.text = getString(R.string.status_keyword_too_short)
             appendLog("입력 오류: 찾을 닉네임 키워드는 2글자 이상 입력해야 합니다.")
@@ -329,13 +399,13 @@ class MainActivity : AppCompatActivity() {
         if (missing.isNotEmpty()) {
             val missingText = missing.joinToString(", ")
             tvStatusSummary.text = getString(R.string.status_missing_permissions, missingText)
-            appendLog("준비 미완료: $missingText 항목을 먼저 완료해 주세요.")
+            appendLog("키워드 '$keyword' 저장됨 (남은 준비: $missingText)")
             return
         }
 
         isSimulating = true
-        tvStatusSummary.text = getString(R.string.status_step2_ready, keyword)
-        appendLog("2단계 준비 완료: '$keyword' 대상 실제 화면 캡처가 가능합니다. (OCR·자동 스와이프는 다음 단계)")
+        tvStatusSummary.text = getString(R.string.status_step3_ready, keyword)
+        appendLog("3단계 준비 완료: '$keyword' 탐지가 준비되었습니다. [3초 뒤 OCR] 또는 상단 알림 [지금 OCR]을 눌러 보세요.")
     }
 
     private fun refreshPermissionStatus() {
@@ -377,18 +447,54 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshCapturePreview() {
+        val okColor = ContextCompat.getColor(this, R.color.status_ok)
+        val warnColor = ContextCompat.getColor(this, R.color.status_warn)
+        val defaultColor = ContextCompat.getColor(this, R.color.text_primary)
+
         val bitmap = CaptureState.lastBitmap
         if (bitmap != null && !bitmap.isRecycled) {
+            val filterLabel = getString(
+                if (CaptureState.lastUsedFilter) R.string.filter_bright else R.string.filter_raw
+            )
             ivCapturePreview.setImageBitmap(bitmap)
             tvCaptureInfo.text = getString(
                 R.string.capture_preview_info,
                 CaptureState.lastWidth,
                 CaptureState.lastHeight,
-                CaptureState.lastTimestamp
+                CaptureState.lastTimestamp,
+                filterLabel
             )
         } else {
             ivCapturePreview.setImageDrawable(null)
             tvCaptureInfo.text = getString(R.string.capture_preview_empty)
+        }
+
+        if (CaptureState.hasOcrResult) {
+            val kw = CaptureState.lastOcrKeyword
+            val lineCount = CaptureState.lastOcrLineCount
+            val elapsed = CaptureState.lastOcrElapsedMs
+            val matchCount = CaptureState.lastMatchCount
+
+            if (kw.length >= 2) {
+                if (matchCount > 0) {
+                    tvOcrResult.text = getString(R.string.ocr_result_found, kw, matchCount, lineCount, elapsed)
+                    tvOcrResult.setTextColor(okColor)
+                } else {
+                    tvOcrResult.text = getString(R.string.ocr_result_not_found, kw, lineCount, elapsed)
+                    tvOcrResult.setTextColor(warnColor)
+                }
+            } else {
+                tvOcrResult.text = getString(R.string.ocr_result_only_scan, lineCount, elapsed)
+                tvOcrResult.setTextColor(defaultColor)
+            }
+
+            tvOcrText.text = CaptureState.lastOcrFullText.ifEmpty {
+                getString(R.string.ocr_text_none)
+            }
+        } else {
+            tvOcrResult.text = getString(R.string.ocr_result_empty)
+            tvOcrResult.setTextColor(defaultColor)
+            tvOcrText.text = getString(R.string.ocr_text_placeholder)
         }
     }
 
