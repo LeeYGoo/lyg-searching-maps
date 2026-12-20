@@ -11,8 +11,8 @@ android {
         applicationId = "com.leeygoo.searchingmaps"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0-step1"
+        versionCode = 3
+        versionName = "0.3.0-step3"
     }
 
     buildTypes {
@@ -40,4 +40,5 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.activity:activity-ktx:1.9.0")
+    implementation("com.google.mlkit:text-recognition-korean:16.0.0")
 }
