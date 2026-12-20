@@ -1,1 +1,0 @@
-python hsv_picker.py debug_candidates.png
