@@ -42,15 +42,28 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_KEYWORD = "target_keyword"
         private const val KEY_IGNORE_WHITESPACE = "ignore_whitespace"
         private const val KEY_BRIGHT_FILTER = "bright_text_filter"
+        private const val KEY_STOP_ON_MATCH = "stop_on_match"
+        private const val KEY_SIMILARITY_THRESHOLD = "similarity_threshold"
+        private const val KEY_SETTLE_DELAY_MS = "settle_delay_ms"
+        private const val KEY_MAX_SWIPES = "max_swipes"
+        private const val KEY_MAX_ROWS = "max_rows"
     }
 
     private lateinit var etKeyword: EditText
+    private lateinit var etSimilarityThreshold: EditText
+    private lateinit var etSettleDelayMs: EditText
+    private lateinit var etMaxSwipes: EditText
+    private lateinit var etMaxRows: EditText
+
     private lateinit var cbIgnoreWhitespace: CheckBox
     private lateinit var cbBrightTextFilter: CheckBox
+    private lateinit var cbStopOnMatch: CheckBox
+
     private lateinit var tvStatusSummary: TextView
     private lateinit var tvNotificationStatus: TextView
     private lateinit var tvCaptureStatus: TextView
     private lateinit var tvAccessibilityStatus: TextView
+    private lateinit var tvAutoScanStatus: TextView
     private lateinit var tvOcrResult: TextView
     private lateinit var tvOcrText: TextView
     private lateinit var tvCaptureInfo: TextView
@@ -63,6 +76,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnOpenAccessibility: Button
     private lateinit var btnStartTest: Button
     private lateinit var btnStopTest: Button
+    private lateinit var btnAutoScanDelayed: Button
+    private lateinit var btnAutoScanStop: Button
+    private lateinit var btnSwipeTest: Button
     private lateinit var btnCaptureDelayed: Button
     private lateinit var btnCaptureNow: Button
     private lateinit var btnStopCapture: Button
@@ -99,9 +115,10 @@ class MainActivity : AppCompatActivity() {
             bindViews()
             restoreSettings()
             setupListeners()
-            appendLog("3단계 앱이 실행되었습니다. 키워드 입력 후 [캡처 연결] → [3초 뒤 OCR]을 테스트해 보세요.")
+            appendLog("4단계 앱이 실행되었습니다. 키워드 입력 후 [캡처 연결] → [3초 뒤 자동 탐색]을 테스트해 보세요.")
             refreshPermissionStatus()
             refreshCapturePreview()
+            refreshAutoScanStatus()
             isUiInitialized = true
         } catch (t: Throwable) {
             isUiInitialized = false
@@ -121,9 +138,11 @@ class MainActivity : AppCompatActivity() {
                     refreshCapturePreview()
                 }
                 refreshPermissionStatus()
+                refreshAutoScanStatus()
             }
             refreshPermissionStatus()
             refreshCapturePreview()
+            refreshAutoScanStatus()
         } catch (t: Throwable) {
             showErrorScreen("onResume", t)
         }
@@ -204,12 +223,20 @@ class MainActivity : AppCompatActivity() {
 
     private fun bindViews() {
         etKeyword = findViewById(R.id.etKeyword)
+        etSimilarityThreshold = findViewById(R.id.etSimilarityThreshold)
+        etSettleDelayMs = findViewById(R.id.etSettleDelayMs)
+        etMaxSwipes = findViewById(R.id.etMaxSwipes)
+        etMaxRows = findViewById(R.id.etMaxRows)
+
         cbIgnoreWhitespace = findViewById(R.id.cbIgnoreWhitespace)
         cbBrightTextFilter = findViewById(R.id.cbBrightTextFilter)
+        cbStopOnMatch = findViewById(R.id.cbStopOnMatch)
+
         tvStatusSummary = findViewById(R.id.tvStatusSummary)
         tvNotificationStatus = findViewById(R.id.tvNotificationStatus)
         tvCaptureStatus = findViewById(R.id.tvCaptureStatus)
         tvAccessibilityStatus = findViewById(R.id.tvAccessibilityStatus)
+        tvAutoScanStatus = findViewById(R.id.tvAutoScanStatus)
         tvOcrResult = findViewById(R.id.tvOcrResult)
         tvOcrText = findViewById(R.id.tvOcrText)
         tvCaptureInfo = findViewById(R.id.tvCaptureInfo)
@@ -222,6 +249,9 @@ class MainActivity : AppCompatActivity() {
         btnOpenAccessibility = findViewById(R.id.btnOpenAccessibility)
         btnStartTest = findViewById(R.id.btnStartTest)
         btnStopTest = findViewById(R.id.btnStopTest)
+        btnAutoScanDelayed = findViewById(R.id.btnAutoScanDelayed)
+        btnAutoScanStop = findViewById(R.id.btnAutoScanStop)
+        btnSwipeTest = findViewById(R.id.btnSwipeTest)
         btnCaptureDelayed = findViewById(R.id.btnCaptureDelayed)
         btnCaptureNow = findViewById(R.id.btnCaptureNow)
         btnStopCapture = findViewById(R.id.btnStopCapture)
@@ -229,13 +259,20 @@ class MainActivity : AppCompatActivity() {
 
     private fun restoreSettings() {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val savedKeyword = prefs.getString(KEY_KEYWORD, "").orEmpty()
-        val savedIgnoreWs = prefs.getBoolean(KEY_IGNORE_WHITESPACE, true)
-        val savedBright = prefs.getBoolean(KEY_BRIGHT_FILTER, false)
+        etKeyword.setText(prefs.getString(KEY_KEYWORD, "").orEmpty())
+        cbIgnoreWhitespace.isChecked = prefs.getBoolean(KEY_IGNORE_WHITESPACE, true)
+        cbBrightTextFilter.isChecked = prefs.getBoolean(KEY_BRIGHT_FILTER, false)
+        cbStopOnMatch.isChecked = prefs.getBoolean(KEY_STOP_ON_MATCH, true)
 
-        etKeyword.setText(savedKeyword)
-        cbIgnoreWhitespace.isChecked = savedIgnoreWs
-        cbBrightTextFilter.isChecked = savedBright
+        val sim = prefs.getFloat(KEY_SIMILARITY_THRESHOLD, 95.0f).toDouble().coerceIn(80.0, 99.5)
+        val settle = prefs.getLong(KEY_SETTLE_DELAY_MS, 900L).coerceIn(300L, 5000L)
+        val maxSwipes = prefs.getInt(KEY_MAX_SWIPES, 60).coerceIn(5, 500)
+        val maxRows = prefs.getInt(KEY_MAX_ROWS, 10).coerceIn(1, 50)
+
+        etSimilarityThreshold.setText(String.format(Locale.US, "%.1f", sim))
+        etSettleDelayMs.setText(settle.toString())
+        etMaxSwipes.setText(maxSwipes.toString())
+        etMaxRows.setText(maxRows.toString())
 
         syncOptionsToState()
     }
@@ -247,6 +284,11 @@ class MainActivity : AppCompatActivity() {
             .putString(KEY_KEYWORD, CaptureState.targetKeyword)
             .putBoolean(KEY_IGNORE_WHITESPACE, CaptureState.ignoreWhitespace)
             .putBoolean(KEY_BRIGHT_FILTER, CaptureState.useBrightTextFilter)
+            .putBoolean(KEY_STOP_ON_MATCH, CaptureState.stopOnMatch)
+            .putFloat(KEY_SIMILARITY_THRESHOLD, CaptureState.similarityThreshold.toFloat())
+            .putLong(KEY_SETTLE_DELAY_MS, CaptureState.settleDelayMs)
+            .putInt(KEY_MAX_SWIPES, CaptureState.maxSwipes)
+            .putInt(KEY_MAX_ROWS, CaptureState.maxRows)
             .apply()
     }
 
@@ -254,6 +296,17 @@ class MainActivity : AppCompatActivity() {
         CaptureState.targetKeyword = etKeyword.text?.toString()?.trim().orEmpty()
         CaptureState.ignoreWhitespace = cbIgnoreWhitespace.isChecked
         CaptureState.useBrightTextFilter = cbBrightTextFilter.isChecked
+        CaptureState.stopOnMatch = cbStopOnMatch.isChecked
+
+        val simRaw = etSimilarityThreshold.text?.toString()?.trim()?.toDoubleOrNull() ?: 95.0
+        val settleRaw = etSettleDelayMs.text?.toString()?.trim()?.toLongOrNull() ?: 900L
+        val maxSwipesRaw = etMaxSwipes.text?.toString()?.trim()?.toIntOrNull() ?: 60
+        val maxRowsRaw = etMaxRows.text?.toString()?.trim()?.toIntOrNull() ?: 10
+
+        CaptureState.similarityThreshold = simRaw.coerceIn(80.0, 99.5)
+        CaptureState.settleDelayMs = settleRaw.coerceIn(300L, 5000L)
+        CaptureState.maxSwipes = maxSwipesRaw.coerceIn(5, 500)
+        CaptureState.maxRows = maxRowsRaw.coerceIn(1, 50)
     }
 
     private fun setupListeners() {
@@ -271,6 +324,12 @@ class MainActivity : AppCompatActivity() {
             CaptureState.useBrightTextFilter = isChecked
             saveSettings()
             appendLog("밝은 글자 강조 전처리: ${if (isChecked) "켜짐" else "꺼짐"}")
+        }
+
+        cbStopOnMatch.setOnCheckedChangeListener { _, isChecked ->
+            CaptureState.stopOnMatch = isChecked
+            saveSettings()
+            appendLog("발견 시 자동 정지: ${if (isChecked) "켜짐" else "꺼짐"}")
         }
 
         btnRequestNotification.setOnClickListener {
@@ -298,6 +357,45 @@ class MainActivity : AppCompatActivity() {
             } else {
                 appendLog("현재 적용된 준비 상태가 없습니다.")
             }
+        }
+
+        btnAutoScanDelayed.setOnClickListener {
+            saveSettings()
+            val kw = CaptureState.targetKeyword
+            if (kw.length < 2) {
+                appendLog("입력 오류: 자동 탐색을 하려면 키워드를 2글자 이상 입력해 주세요.")
+                tvStatusSummary.text = getString(R.string.status_keyword_too_short)
+                return@setOnClickListener
+            }
+            if (!CaptureState.isRunning) {
+                appendLog("먼저 2번 [캡처 연결] 버튼으로 화면 공유를 연결해 주세요.")
+                return@setOnClickListener
+            }
+            if (!MapAccessibilityService.isConnected()) {
+                appendLog("접근성 서비스가 연결되지 않았습니다. 설정 > 접근성에서 껐다 다시 켜 주세요.")
+                return@setOnClickListener
+            }
+            sendCaptureAction(ScreenCaptureService.ACTION_START_AUTOSCAN_DELAYED)
+        }
+
+        btnAutoScanStop.setOnClickListener {
+            if (CaptureState.isAutoScanning) {
+                sendCaptureAction(ScreenCaptureService.ACTION_STOP_AUTOSCAN)
+            } else {
+                appendLog("현재 실행 중인 자동 탐색이 없습니다.")
+            }
+        }
+
+        btnSwipeTest.setOnClickListener {
+            if (!MapAccessibilityService.isConnected()) {
+                appendLog("접근성 서비스가 연결되지 않았습니다. 설정 > 접근성에서 껐다 다시 켜 주세요.")
+                return@setOnClickListener
+            }
+            if (!CaptureState.isRunning) {
+                appendLog("1회 스와이프 테스트도 먼저 2번 [캡처 연결]을 켜 둔 상태에서 진행해 주세요.")
+                return@setOnClickListener
+            }
+            sendCaptureAction(ScreenCaptureService.ACTION_SWIPE_TEST_DELAYED)
         }
 
         btnCaptureDelayed.setOnClickListener {
@@ -333,7 +431,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun requestMediaProjectionAndStart() {
         if (CaptureState.isRunning) {
-            appendLog("화면 캡처 서비스가 이미 실행 중입니다. [3초 뒤 OCR] 또는 상단 알림 [지금 OCR]을 눌러 보세요.")
+            appendLog("화면 캡처 서비스가 이미 실행 중입니다. [3초 뒤 자동 탐색] 또는 [지금 OCR]을 눌러 보세요.")
             return
         }
         try {
@@ -352,14 +450,16 @@ class MainActivity : AppCompatActivity() {
                 putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
             }
             ContextCompat.startForegroundService(this, serviceIntent)
-            appendLog("화면 캡처 권한 승인 완료! 캡처·OCR 서비스를 시작합니다.")
+            appendLog("화면 캡처 권한 승인 완료! 캡처·OCR·자동 탐색 서비스를 시작합니다.")
         } catch (e: Exception) {
             appendLog("캡처 서비스 실행 실패: ${e.message}")
         }
     }
 
     private fun sendCaptureAction(action: String) {
-        if (!CaptureState.isRunning && action != ScreenCaptureService.ACTION_STOP) {
+        val allowsWhenStopped = action == ScreenCaptureService.ACTION_STOP ||
+            action == ScreenCaptureService.ACTION_STOP_AUTOSCAN
+        if (!CaptureState.isRunning && !allowsWhenStopped) {
             appendLog("먼저 2번 [캡처 연결] 버튼으로 화면 공유 권한을 허용해 주세요.")
             return
         }
@@ -369,7 +469,7 @@ class MainActivity : AppCompatActivity() {
             }
             startService(intent)
         } catch (e: Exception) {
-            appendLog("캡처·OCR 명령 전달 오류: ${e.message}")
+            appendLog("서비스 명령 전달 오류: ${e.message}")
         }
     }
 
@@ -394,7 +494,7 @@ class MainActivity : AppCompatActivity() {
         val missing = mutableListOf<String>()
         if (!hasNotificationPermission()) missing.add("알림")
         if (!CaptureState.isRunning) missing.add("화면 캡처 연결")
-        if (!isAccessibilityServiceEnabled()) missing.add("접근성")
+        if (!MapAccessibilityService.isConnected()) missing.add("접근성 연결")
 
         if (missing.isNotEmpty()) {
             val missingText = missing.joinToString(", ")
@@ -404,14 +504,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         isSimulating = true
-        tvStatusSummary.text = getString(R.string.status_step3_ready, keyword)
-        appendLog("3단계 준비 완료: '$keyword' 탐지가 준비되었습니다. [3초 뒤 OCR] 또는 상단 알림 [지금 OCR]을 눌러 보세요.")
+        tvStatusSummary.text = getString(R.string.status_step4_ready, keyword)
+        appendLog(
+            "4단계 준비 완료: '$keyword' (유사도 ${CaptureState.similarityThreshold}%, 대기 ${CaptureState.settleDelayMs}ms, 최대 ${CaptureState.maxSwipes}회/${CaptureState.maxRows}행)"
+        )
     }
 
     private fun refreshPermissionStatus() {
         val notifOk = hasNotificationPermission()
         val captureRunning = CaptureState.isRunning
-        val accOk = isAccessibilityServiceEnabled()
+        val accSettingOn = isAccessibilityServiceEnabled()
+        val accBound = MapAccessibilityService.isConnected()
 
         val okColor = ContextCompat.getColor(this, R.color.status_ok)
         val warnColor = ContextCompat.getColor(this, R.color.status_warn)
@@ -430,19 +533,47 @@ class MainActivity : AppCompatActivity() {
         }
         tvCaptureStatus.setTextColor(if (captureRunning) okColor else warnColor)
 
-        tvAccessibilityStatus.text = if (accOk) {
-            getString(R.string.perm_enabled)
-        } else {
-            getString(R.string.perm_disabled)
+        tvAccessibilityStatus.text = when {
+            accBound -> getString(R.string.perm_enabled)
+            accSettingOn -> getString(R.string.perm_enabled_unbound)
+            else -> getString(R.string.perm_disabled)
         }
-        tvAccessibilityStatus.setTextColor(if (accOk) okColor else warnColor)
+        tvAccessibilityStatus.setTextColor(if (accBound) okColor else warnColor)
 
         if (!isSimulating) {
-            tvStatusSummary.text = if (notifOk && captureRunning && accOk) {
+            tvStatusSummary.text = if (notifOk && captureRunning && accBound) {
                 getString(R.string.status_all_ready)
             } else {
                 getString(R.string.status_idle)
             }
+        }
+    }
+
+    private fun refreshAutoScanStatus() {
+        val okColor = ContextCompat.getColor(this, R.color.status_ok)
+        val defaultColor = ContextCompat.getColor(this, R.color.text_primary)
+        val warnColor = ContextCompat.getColor(this, R.color.status_warn)
+
+        if (CaptureState.isAutoScanning) {
+            tvAutoScanStatus.text = getString(
+                R.string.autoscan_status_running,
+                CaptureState.scanRow,
+                CaptureState.scanSwipeCount,
+                CaptureState.maxSwipes,
+                CaptureState.scanDirectionLabel.ifEmpty { "대기" }
+            )
+            tvAutoScanStatus.setTextColor(okColor)
+        } else if (CaptureState.lastAutoScanSummary.isNotEmpty()) {
+            tvAutoScanStatus.text = getString(
+                R.string.autoscan_status_last,
+                CaptureState.lastAutoScanSummary
+            )
+            tvAutoScanStatus.setTextColor(
+                if (CaptureState.lastAutoScanSummary.contains("발견")) okColor else warnColor
+            )
+        } else {
+            tvAutoScanStatus.text = getString(R.string.autoscan_status_idle)
+            tvAutoScanStatus.setTextColor(defaultColor)
         }
     }
 
@@ -530,7 +661,7 @@ class MainActivity : AppCompatActivity() {
     private fun appendLog(message: String) {
         val timestamp = timeFormat.format(Date())
         logLines.addLast("[$timestamp] $message")
-        while (logLines.size > 80) {
+        while (logLines.size > 120) {
             logLines.removeFirst()
         }
         tvLog.text = logLines.joinToString("\n")
