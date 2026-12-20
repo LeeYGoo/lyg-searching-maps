@@ -24,7 +24,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="@string/step2_subtitle"
+            android:text="@string/step3_subtitle"
             android:textColor="@color/text_secondary"
             android:textSize="13sp" />
 
@@ -102,10 +102,31 @@
                     android:textColorHint="@color/text_secondary"
                     android:textSize="15sp" />
 
+                <CheckBox
+                    android:id="@+id/cbIgnoreWhitespace"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:buttonTint="@color/primary"
+                    android:checked="true"
+                    android:text="@string/chk_ignore_whitespace"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp" />
+
+                <CheckBox
+                    android:id="@+id/cbBrightTextFilter"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:buttonTint="@color/primary"
+                    android:checked="false"
+                    android:text="@string/chk_bright_text_filter"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp" />
+
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
+                    android:layout_marginTop="8dp"
                     android:orientation="horizontal">
 
                     <Button
@@ -299,7 +320,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="@string/label_capture_section"
+                    android:text="@string/label_ocr_section"
                     android:textColor="@color/text_primary"
                     android:textSize="15sp"
                     android:textStyle="bold" />
@@ -308,7 +329,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
-                    android:text="@string/capture_guide"
+                    android:text="@string/ocr_guide"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp" />
 
@@ -325,7 +346,7 @@
                         android:layout_marginEnd="4dp"
                         android:layout_weight="1"
                         android:backgroundTint="@color/primary"
-                        android:text="@string/btn_capture_delayed"
+                        android:text="@string/btn_ocr_delayed"
                         android:textColor="@color/white"
                         android:textSize="12sp" />
 
@@ -337,7 +358,7 @@
                         android:layout_marginEnd="4dp"
                         android:layout_weight="1"
                         android:backgroundTint="@color/btn_secondary_bg"
-                        android:text="@string/btn_capture_now"
+                        android:text="@string/btn_ocr_now"
                         android:textColor="@color/text_primary"
                         android:textSize="12sp" />
 
@@ -354,10 +375,20 @@
                 </LinearLayout>
 
                 <TextView
-                    android:id="@+id/tvCaptureInfo"
+                    android:id="@+id/tvOcrResult"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
+                    android:text="@string/ocr_result_empty"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvCaptureInfo"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
                     android:text="@string/capture_preview_empty"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp" />
@@ -370,9 +401,36 @@
                     android:adjustViewBounds="true"
                     android:background="@color/log_bg"
                     android:contentDescription="@string/capture_preview_desc"
-                    android:maxHeight="260dp"
+                    android:maxHeight="280dp"
                     android:minHeight="120dp"
                     android:scaleType="fitCenter" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="@string/label_ocr_text_title"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <ScrollView
+                    android:layout_width="match_parent"
+                    android:layout_height="120dp"
+                    android:layout_marginTop="6dp"
+                    android:background="@color/input_bg"
+                    android:nestedScrollingEnabled="true"
+                    android:padding="10dp">
+
+                    <TextView
+                        android:id="@+id/tvOcrText"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/ocr_text_placeholder"
+                        android:textColor="@color/text_primary"
+                        android:textIsSelectable="true"
+                        android:textSize="12sp" />
+                </ScrollView>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
