@@ -16,6 +16,7 @@ import android.provider.Settings
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -23,7 +24,9 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.leeygoo.searchingmaps.service.CaptureState
 import com.leeygoo.searchingmaps.service.MapAccessibilityService
+import com.leeygoo.searchingmaps.service.ScreenCaptureService
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.text.SimpleDateFormat
@@ -37,6 +40,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvNotificationStatus: TextView
     private lateinit var tvCaptureStatus: TextView
     private lateinit var tvAccessibilityStatus: TextView
+    private lateinit var tvCaptureInfo: TextView
+    private lateinit var ivCapturePreview: ImageView
     private lateinit var tvLog: TextView
     private lateinit var scrollLog: ScrollView
 
@@ -45,11 +50,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnOpenAccessibility: Button
     private lateinit var btnStartTest: Button
     private lateinit var btnStopTest: Button
+    private lateinit var btnCaptureDelayed: Button
+    private lateinit var btnCaptureNow: Button
+    private lateinit var btnStopCapture: Button
 
-    private var isMediaProjectionConfirmed = false
     private var isSimulating = false
     private var isUiInitialized = false
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private val logLines = ArrayDeque<String>()
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
@@ -64,10 +72,8 @@ class MainActivity : AppCompatActivity() {
     private val mediaProjectionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-                isMediaProjectionConfirmed = true
-                appendLog("화면 캡처 권한 허용이 확인되었습니다. (실제 캡처 서비스 연결은 다음 단계)")
+                startCaptureService(result.resultCode, result.data!!)
             } else {
-                isMediaProjectionConfirmed = false
                 appendLog("화면 캡처 권한 요청이 취소되었거나 거부되었습니다.")
             }
             refreshPermissionStatus()
@@ -79,8 +85,9 @@ class MainActivity : AppCompatActivity() {
             setContentView(R.layout.activity_main)
             bindViews()
             setupListeners()
-            appendLog("1단계 앱이 실행되었습니다. 위에서부터 권한 상태를 확인해 보세요.")
+            appendLog("2단계 앱이 실행되었습니다. [캡처 연결] 후 캡처 테스트를 진행해 보세요.")
             refreshPermissionStatus()
+            refreshCapturePreview()
             isUiInitialized = true
         } catch (t: Throwable) {
             isUiInitialized = false
@@ -92,10 +99,25 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         if (!isUiInitialized) return
         try {
+            CaptureState.setListener { logMessage, updatePreview ->
+                if (!logMessage.isNullOrEmpty()) {
+                    appendLog(logMessage)
+                }
+                if (updatePreview) {
+                    refreshCapturePreview()
+                }
+                refreshPermissionStatus()
+            }
             refreshPermissionStatus()
+            refreshCapturePreview()
         } catch (t: Throwable) {
             showErrorScreen("onResume", t)
         }
+    }
+
+    override fun onPause() {
+        CaptureState.setListener(null)
+        super.onPause()
     }
 
     private fun showErrorScreen(stage: String, error: Throwable) {
@@ -169,6 +191,8 @@ class MainActivity : AppCompatActivity() {
         tvNotificationStatus = findViewById(R.id.tvNotificationStatus)
         tvCaptureStatus = findViewById(R.id.tvCaptureStatus)
         tvAccessibilityStatus = findViewById(R.id.tvAccessibilityStatus)
+        tvCaptureInfo = findViewById(R.id.tvCaptureInfo)
+        ivCapturePreview = findViewById(R.id.ivCapturePreview)
         tvLog = findViewById(R.id.tvLog)
         scrollLog = findViewById(R.id.scrollLog)
 
@@ -177,6 +201,9 @@ class MainActivity : AppCompatActivity() {
         btnOpenAccessibility = findViewById(R.id.btnOpenAccessibility)
         btnStartTest = findViewById(R.id.btnStartTest)
         btnStopTest = findViewById(R.id.btnStopTest)
+        btnCaptureDelayed = findViewById(R.id.btnCaptureDelayed)
+        btnCaptureNow = findViewById(R.id.btnCaptureNow)
+        btnStopCapture = findViewById(R.id.btnStopCapture)
     }
 
     private fun setupListeners() {
@@ -185,7 +212,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnTestCapture.setOnClickListener {
-            requestMediaProjectionCheck()
+            requestMediaProjectionAndStart()
         }
 
         btnOpenAccessibility.setOnClickListener {
@@ -200,9 +227,25 @@ class MainActivity : AppCompatActivity() {
             if (isSimulating) {
                 isSimulating = false
                 tvStatusSummary.text = getString(R.string.status_stopped)
-                appendLog("탐색 테스트를 정지했습니다.")
+                appendLog("준비 점검 상태를 해제했습니다.")
             } else {
-                appendLog("현재 실행 중인 테스트가 없습니다.")
+                appendLog("현재 실행 중인 준비 점검이 없습니다.")
+            }
+        }
+
+        btnCaptureDelayed.setOnClickListener {
+            sendCaptureAction(ScreenCaptureService.ACTION_CAPTURE_DELAYED)
+        }
+
+        btnCaptureNow.setOnClickListener {
+            sendCaptureAction(ScreenCaptureService.ACTION_CAPTURE_NOW)
+        }
+
+        btnStopCapture.setOnClickListener {
+            if (CaptureState.isRunning) {
+                sendCaptureAction(ScreenCaptureService.ACTION_STOP)
+            } else {
+                appendLog("실행 중인 화면 캡처 서비스가 없습니다.")
             }
         }
     }
@@ -219,12 +262,45 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun requestMediaProjectionCheck() {
+    private fun requestMediaProjectionAndStart() {
+        if (CaptureState.isRunning) {
+            appendLog("화면 캡처 서비스가 이미 실행 중입니다. [3초 뒤 캡처] 또는 알림의 [지금 캡처]를 눌러 보세요.")
+            return
+        }
         try {
             val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             mediaProjectionLauncher.launch(manager.createScreenCaptureIntent())
         } catch (e: Exception) {
-            appendLog("화면 캡처 권한 요청 중 오류가 발생했습니다: ${e.message}")
+            appendLog("화면 캡처 권한 요청 오류: ${e.message}")
+        }
+    }
+
+    private fun startCaptureService(resultCode: Int, data: Intent) {
+        try {
+            val serviceIntent = Intent(this, ScreenCaptureService::class.java).apply {
+                action = ScreenCaptureService.ACTION_START
+                putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
+                putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
+            }
+            ContextCompat.startForegroundService(this, serviceIntent)
+            appendLog("화면 캡처 권한 승인 완료! 포그라운드 서비스를 시작합니다.")
+        } catch (e: Exception) {
+            appendLog("캡처 서비스 실행 실패: ${e.message}")
+        }
+    }
+
+    private fun sendCaptureAction(action: String) {
+        if (!CaptureState.isRunning && action != ScreenCaptureService.ACTION_STOP) {
+            appendLog("먼저 2번 [캡처 연결] 버튼으로 화면 공유 권한을 허용해 주세요.")
+            return
+        }
+        try {
+            val intent = Intent(this, ScreenCaptureService::class.java).apply {
+                this.action = action
+            }
+            startService(intent)
+        } catch (e: Exception) {
+            appendLog("캡처 명령 전달 오류: ${e.message}")
         }
     }
 
@@ -247,23 +323,24 @@ class MainActivity : AppCompatActivity() {
 
         val missing = mutableListOf<String>()
         if (!hasNotificationPermission()) missing.add("알림")
-        if (!isMediaProjectionConfirmed) missing.add("화면 캡처")
+        if (!CaptureState.isRunning) missing.add("화면 캡처 연결")
         if (!isAccessibilityServiceEnabled()) missing.add("접근성")
 
         if (missing.isNotEmpty()) {
             val missingText = missing.joinToString(", ")
             tvStatusSummary.text = getString(R.string.status_missing_permissions, missingText)
-            appendLog("권한 미완료: $missingText 권한을 먼저 확인해 주세요.")
+            appendLog("준비 미완료: $missingText 항목을 먼저 완료해 주세요.")
             return
         }
 
         isSimulating = true
-        tvStatusSummary.text = getString(R.string.status_step1_ready, keyword)
-        appendLog("1단계 점검 완료: '$keyword' 탐색 준비가 끝났습니다. (실제 캡처·OCR·스와이프는 다음 단계 연결)")
+        tvStatusSummary.text = getString(R.string.status_step2_ready, keyword)
+        appendLog("2단계 준비 완료: '$keyword' 대상 실제 화면 캡처가 가능합니다. (OCR·자동 스와이프는 다음 단계)")
     }
 
     private fun refreshPermissionStatus() {
         val notifOk = hasNotificationPermission()
+        val captureRunning = CaptureState.isRunning
         val accOk = isAccessibilityServiceEnabled()
 
         val okColor = ContextCompat.getColor(this, R.color.status_ok)
@@ -276,12 +353,12 @@ class MainActivity : AppCompatActivity() {
         }
         tvNotificationStatus.setTextColor(if (notifOk) okColor else warnColor)
 
-        tvCaptureStatus.text = if (isMediaProjectionConfirmed) {
+        tvCaptureStatus.text = if (captureRunning) {
             getString(R.string.perm_confirmed)
         } else {
             getString(R.string.perm_unconfirmed)
         }
-        tvCaptureStatus.setTextColor(if (isMediaProjectionConfirmed) okColor else warnColor)
+        tvCaptureStatus.setTextColor(if (captureRunning) okColor else warnColor)
 
         tvAccessibilityStatus.text = if (accOk) {
             getString(R.string.perm_enabled)
@@ -291,11 +368,27 @@ class MainActivity : AppCompatActivity() {
         tvAccessibilityStatus.setTextColor(if (accOk) okColor else warnColor)
 
         if (!isSimulating) {
-            tvStatusSummary.text = if (notifOk && isMediaProjectionConfirmed && accOk) {
+            tvStatusSummary.text = if (notifOk && captureRunning && accOk) {
                 getString(R.string.status_all_ready)
             } else {
                 getString(R.string.status_idle)
             }
+        }
+    }
+
+    private fun refreshCapturePreview() {
+        val bitmap = CaptureState.lastBitmap
+        if (bitmap != null && !bitmap.isRecycled) {
+            ivCapturePreview.setImageBitmap(bitmap)
+            tvCaptureInfo.text = getString(
+                R.string.capture_preview_info,
+                CaptureState.lastWidth,
+                CaptureState.lastHeight,
+                CaptureState.lastTimestamp
+            )
+        } else {
+            ivCapturePreview.setImageDrawable(null)
+            tvCaptureInfo.text = getString(R.string.capture_preview_empty)
         }
     }
 
@@ -330,9 +423,20 @@ class MainActivity : AppCompatActivity() {
 
     private fun appendLog(message: String) {
         val timestamp = timeFormat.format(Date())
-        val line = "[$timestamp] $message"
-        val current = tvLog.text?.toString().orEmpty()
-        tvLog.text = if (current.isEmpty()) line else "$current\n$line"
-        scrollLog.post { scrollLog.fullScroll(View.FOCUS_DOWN) }
+        logLines.addLast("[$timestamp] $message")
+        while (logLines.size > 80) {
+            logLines.removeFirst()
+        }
+        tvLog.text = logLines.joinToString("\n")
+        tvLog.post {
+            scrollLog.post {
+                val child = scrollLog.getChildAt(0)
+                if (child != null) {
+                    scrollLog.scrollTo(0, child.bottom)
+                } else {
+                    scrollLog.fullScroll(View.FOCUS_DOWN)
+                }
+            }
+        }
     }
 }
