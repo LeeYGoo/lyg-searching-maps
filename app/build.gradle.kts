@@ -11,8 +11,8 @@ android {
         applicationId = "com.leeygoo.searchingmaps"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "0.4.0-step4"
+        versionCode = 5
+        versionName = "0.5.0-step5"
     }
 
     buildTypes {
