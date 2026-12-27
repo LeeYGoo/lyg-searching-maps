@@ -9,6 +9,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
@@ -22,6 +23,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import android.widget.Toast
@@ -31,6 +33,7 @@ import com.leeygoo.searchingmaps.R
 import com.leeygoo.searchingmaps.ocr.ImageSimilarity
 import com.leeygoo.searchingmaps.ocr.OcrOutcome
 import com.leeygoo.searchingmaps.ocr.OcrProcessor
+import com.leeygoo.searchingmaps.overlay.FloatingOverlayManager
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -41,6 +44,12 @@ object CaptureState {
 
     @Volatile
     var isAutoScanning: Boolean = false
+
+    @Volatile
+    var isFloatingVisible: Boolean = false
+
+    @Volatile
+    var useFloatingOverlay: Boolean = true
 
     @Volatile
     var targetKeyword: String = ""
@@ -151,6 +160,9 @@ class ScreenCaptureService : Service() {
         const val ACTION_START_AUTOSCAN_DELAYED = "com.leeygoo.searchingmaps.action.START_AUTOSCAN_DELAYED"
         const val ACTION_STOP_AUTOSCAN = "com.leeygoo.searchingmaps.action.STOP_AUTOSCAN"
         const val ACTION_SWIPE_TEST_DELAYED = "com.leeygoo.searchingmaps.action.SWIPE_TEST_DELAYED"
+        const val ACTION_SHOW_FLOATING = "com.leeygoo.searchingmaps.action.SHOW_FLOATING"
+        const val ACTION_HIDE_FLOATING = "com.leeygoo.searchingmaps.action.HIDE_FLOATING"
+        const val ACTION_UPDATE_FLOATING = "com.leeygoo.searchingmaps.action.UPDATE_FLOATING"
         const val ACTION_STOP = "com.leeygoo.searchingmaps.action.STOP_CAPTURE"
 
         const val EXTRA_RESULT_CODE = "extra_result_code"
@@ -162,6 +174,7 @@ class ScreenCaptureService : Service() {
         private const val MATCH_NOTIFICATION_ID = 2001
 
         private const val DELAYED_START_MS = 3000L
+        private const val FLOATING_START_DELAY_MS = 250L
         private const val RESIZE_SETTLE_MS = 250L
         private const val MAX_RETRY_COUNT = 12
         private const val AUTO_RETRY_AFTER_SWIPE = 5
@@ -190,6 +203,7 @@ class ScreenCaptureService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private val ocrProcessor = OcrProcessor()
+    private var floatingOverlay: FloatingOverlayManager? = null
 
     @Volatile
     private var isProcessing = false
@@ -218,9 +232,23 @@ class ScreenCaptureService : Service() {
         thread.start()
         captureThread = thread
         captureHandler = Handler(thread.looper)
+
+        floatingOverlay = FloatingOverlayManager(
+            context = this,
+            onStartAutoScan = { scheduleAutoScan(FLOATING_START_DELAY_MS) },
+            onStopAutoScan = { stopAutoScanInternal("플로팅 버튼으로 중지됨", showToastMsg = true) },
+            onSingleOcr = { scheduleSingleCapture(FLOATING_START_DELAY_MS) },
+            onOpenApp = { openMainActivity() },
+            onHideRequested = { hideFloatingOverlay(notifyUser = true) }
+        )
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        floatingOverlay?.reclampToScreen()
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action ?: ACTION_START) {
@@ -231,6 +259,9 @@ class ScreenCaptureService : Service() {
             ACTION_START_AUTOSCAN_DELAYED -> scheduleAutoScan(DELAYED_START_MS)
             ACTION_STOP_AUTOSCAN -> stopAutoScanInternal("사용자 요청으로 중지됨", showToastMsg = true)
             ACTION_SWIPE_TEST_DELAYED -> scheduleSwipeTest(DELAYED_START_MS)
+            ACTION_SHOW_FLOATING -> showFloatingOverlay(notifyIfNoPerm = true)
+            ACTION_HIDE_FLOATING -> hideFloatingOverlay(notifyUser = false)
+            ACTION_UPDATE_FLOATING -> floatingOverlay?.refresh()
             ACTION_STOP -> {
                 stopAutoScanInternal("서비스 종료", showToastMsg = false)
                 CaptureState.emit("화면 캡처·OCR 서비스를 중지했습니다.")
@@ -257,6 +288,9 @@ class ScreenCaptureService : Service() {
         }
 
         if (CaptureState.isRunning && mediaProjection != null) {
+            if (CaptureState.useFloatingOverlay) {
+                showFloatingOverlay(notifyIfNoPerm = false)
+            }
             CaptureState.emit("화면 캡처 서비스가 이미 실행 중입니다.")
             return
         }
@@ -287,10 +321,60 @@ class ScreenCaptureService : Service() {
 
             setupVirtualDisplay(projection)
             CaptureState.isRunning = true
-            CaptureState.emit("캡처·OCR·자동 탐색 서비스 연결 완료! 키워드 입력 후 [3초 뒤 자동 탐색]을 눌러 보세요.")
+
+            if (CaptureState.useFloatingOverlay && Settings.canDrawOverlays(this)) {
+                showFloatingOverlay(notifyIfNoPerm = false)
+                CaptureState.emit("캡처 연결 완료! 게임 화면 위 플로팅 버튼이 표시되었습니다.")
+            } else if (CaptureState.useFloatingOverlay) {
+                CaptureState.emit("캡처 연결 완료! 플로팅 버튼을 쓰려면 4번 [다른 앱 위에 표시] 권한을 켜 주세요.")
+            } else {
+                CaptureState.emit("캡처 연결 완료! [플로팅 표시] 또는 [3초 뒤 자동 탐색]으로 시작하세요.")
+            }
         } catch (t: Throwable) {
             CaptureState.emit("캡처 서비스 시작 오류: ${t::class.java.simpleName} - ${t.message}")
             stopCaptureAndSelf()
+        }
+    }
+
+    private fun showFloatingOverlay(notifyIfNoPerm: Boolean) {
+        if (!CaptureState.isRunning) {
+            CaptureState.emit("먼저 2번 [캡처 연결]을 켜 주세요.")
+            return
+        }
+        if (!Settings.canDrawOverlays(this)) {
+            CaptureState.isFloatingVisible = false
+            if (notifyIfNoPerm) {
+                CaptureState.emit("4번 [다른 앱 위에 표시] 권한이 꺼져 있습니다.")
+                showToast("다른 앱 위에 표시 권한을 먼저 허용해 주세요.")
+            }
+            return
+        }
+        val shown = floatingOverlay?.show() == true
+        CaptureState.isFloatingVisible = shown
+        if (shown) {
+            CaptureState.emit("플로팅 버튼을 화면에 표시했습니다. (끌어서 이동 가능)")
+        }
+    }
+
+    private fun hideFloatingOverlay(notifyUser: Boolean) {
+        floatingOverlay?.hide()
+        CaptureState.isFloatingVisible = false
+        CaptureState.emit("플로팅 버튼을 숨겼습니다.")
+        if (notifyUser) {
+            showToast("플로팅 숨김 (앱에서 다시 표시 가능)")
+        }
+    }
+
+    private fun openMainActivity() {
+        try {
+            val intent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            startActivity(intent)
+        } catch (t: Throwable) {
+            CaptureState.emit("앱 화면 열기 실패: ${t.message}")
         }
     }
 
@@ -341,6 +425,7 @@ class ScreenCaptureService : Service() {
             displayDensity = density
             oldReader?.close()
             prevSignature = null
+            floatingOverlay?.reclampToScreen()
             CaptureState.emit("화면 회전 감지: 캡처 해상도를 ${safeW}×${safeH}로 자동 조정했습니다.")
             true
         } catch (t: Throwable) {
@@ -381,7 +466,8 @@ class ScreenCaptureService : Service() {
             return
         }
         if (CaptureState.isAutoScanning) {
-            CaptureState.emit("자동 탐색 중에는 먼저 [탐색 중지]를 눌러 주세요.")
+            CaptureState.emit("자동 탐색 중에는 먼저 [정지]를 눌러 주세요.")
+            showToast("자동 탐색 중입니다. 먼저 정지해 주세요.")
             return
         }
         val handler = captureHandler ?: return
@@ -392,7 +478,7 @@ class ScreenCaptureService : Service() {
 
         isProcessing = true
         val keyword = CaptureState.targetKeyword.trim()
-        if (delayMs > 0L) {
+        if (delayMs >= 1000L) {
             val label = if (keyword.length >= 2) "'$keyword' 검색" else "전체 글자 인식"
             CaptureState.emit("3초 뒤 단일 화면 OCR($label)을 실행합니다. 게임 화면으로 전환해 보세요.")
         } else {
@@ -417,7 +503,7 @@ class ScreenCaptureService : Service() {
         val keyword = CaptureState.targetKeyword.trim()
         if (keyword.length < 2) {
             CaptureState.emit("자동 탐색을 시작하려면 2글자 이상 키워드를 입력해 주세요.")
-            showToast("키워드를 2글자 이상 입력하세요.")
+            showToast("먼저 앱에서 키워드를 2글자 이상 입력해 주세요.")
             return
         }
         if (MapAccessibilityService.instance == null) {
@@ -443,13 +529,14 @@ class ScreenCaptureService : Service() {
         gestureFailStreak = 0
         isProcessing = false
 
-        val guide = if (delayMs > 0L) {
+        val guide = if (delayMs >= 1000L) {
             "3초 뒤 '${keyword}' 자동 탐색을 시작합니다! 지금 게임 지도 화면으로 전환하세요."
         } else {
-            "'${keyword}' 자동 탐색을 바로 시작합니다!"
+            "'${keyword}' 자동 탐색을 시작합니다!"
         }
         CaptureState.emit(guide, updatePreview = true)
-        showToast(if (delayMs > 0L) "3초 뒤 자동 탐색 시작!" else "자동 탐색 시작!")
+        floatingOverlay?.refresh()
+        showToast(if (delayMs >= 1000L) "3초 뒤 자동 탐색 시작!" else "'${keyword}' 자동 탐색 시작!")
         updateCaptureNotification(
             getString(R.string.notif_text_autoscan, keyword, "시작 준비 중"),
             scanning = true
@@ -483,6 +570,7 @@ class ScreenCaptureService : Service() {
             val timestamp = timeFormat.format(Date())
             CaptureState.lastAutoScanSummary = "$reason (${CaptureState.scanRow}행 · ${CaptureState.scanSwipeCount}회 · $timestamp)"
             CaptureState.emit("자동 탐색 종료: ${CaptureState.lastAutoScanSummary}", updatePreview = true)
+            floatingOverlay?.refresh()
             if (CaptureState.isRunning) {
                 updateCaptureNotification(
                     "탐색 종료: $reason ($timestamp)",
@@ -583,6 +671,7 @@ class ScreenCaptureService : Service() {
                 horizontalDir = -horizontalDir
                 CaptureState.scanRow += 1
                 CaptureState.scanDirectionLabel = if (horizontalDir > 0) "우측" else "좌측"
+                floatingOverlay?.refresh()
                 CaptureState.emit(
                     String.format(
                         Locale.getDefault(),
@@ -732,6 +821,7 @@ class ScreenCaptureService : Service() {
 
         CaptureState.scanSwipeCount += 1
         CaptureState.scanDirectionLabel = dirLabel
+        floatingOverlay?.refresh()
         updateCaptureNotification(
             getString(R.string.notif_text_autoscan, CaptureState.targetKeyword, dirLabel),
             scanning = true
@@ -1047,6 +1137,8 @@ class ScreenCaptureService : Service() {
     }
 
     private fun cleanupProjection() {
+        floatingOverlay?.hide()
+        CaptureState.isFloatingVisible = false
         CaptureState.isRunning = false
         CaptureState.isAutoScanning = false
         scanSessionId++
@@ -1095,6 +1187,7 @@ class ScreenCaptureService : Service() {
         captureThread?.quitSafely()
         captureThread = null
         captureHandler = null
+        floatingOverlay = null
         super.onDestroy()
     }
 }
