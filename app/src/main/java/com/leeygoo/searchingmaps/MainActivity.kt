@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -43,6 +44,7 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_IGNORE_WHITESPACE = "ignore_whitespace"
         private const val KEY_BRIGHT_FILTER = "bright_text_filter"
         private const val KEY_STOP_ON_MATCH = "stop_on_match"
+        private const val KEY_USE_FLOATING = "use_floating_overlay"
         private const val KEY_SIMILARITY_THRESHOLD = "similarity_threshold"
         private const val KEY_SETTLE_DELAY_MS = "settle_delay_ms"
         private const val KEY_MAX_SWIPES = "max_swipes"
@@ -58,11 +60,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cbIgnoreWhitespace: CheckBox
     private lateinit var cbBrightTextFilter: CheckBox
     private lateinit var cbStopOnMatch: CheckBox
+    private lateinit var cbUseFloating: CheckBox
 
     private lateinit var tvStatusSummary: TextView
     private lateinit var tvNotificationStatus: TextView
     private lateinit var tvCaptureStatus: TextView
     private lateinit var tvAccessibilityStatus: TextView
+    private lateinit var tvOverlayStatus: TextView
     private lateinit var tvAutoScanStatus: TextView
     private lateinit var tvOcrResult: TextView
     private lateinit var tvOcrText: TextView
@@ -74,8 +78,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnRequestNotification: Button
     private lateinit var btnTestCapture: Button
     private lateinit var btnOpenAccessibility: Button
+    private lateinit var btnOpenOverlaySettings: Button
     private lateinit var btnStartTest: Button
     private lateinit var btnStopTest: Button
+    private lateinit var btnShowFloating: Button
+    private lateinit var btnHideFloating: Button
     private lateinit var btnAutoScanDelayed: Button
     private lateinit var btnAutoScanStop: Button
     private lateinit var btnSwipeTest: Button
@@ -85,6 +92,7 @@ class MainActivity : AppCompatActivity() {
 
     private var isSimulating = false
     private var isUiInitialized = false
+    private var pendingShowFloatingAfterPermission = false
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private val logLines = ArrayDeque<String>()
 
@@ -115,7 +123,7 @@ class MainActivity : AppCompatActivity() {
             bindViews()
             restoreSettings()
             setupListeners()
-            appendLog("4단계 앱이 실행되었습니다. 키워드 입력 후 [캡처 연결] → [3초 뒤 자동 탐색]을 테스트해 보세요.")
+            appendLog("5단계 앱이 실행되었습니다. 4번 권한 허용 후 [캡처 연결] 시 게임 위 플로팅 버튼이 표시됩니다.")
             refreshPermissionStatus()
             refreshCapturePreview()
             refreshAutoScanStatus()
@@ -139,6 +147,14 @@ class MainActivity : AppCompatActivity() {
                 }
                 refreshPermissionStatus()
                 refreshAutoScanStatus()
+            }
+            if (pendingShowFloatingAfterPermission && hasOverlayPermission()) {
+                pendingShowFloatingAfterPermission = false
+                if (CaptureState.isRunning && CaptureState.useFloatingOverlay) {
+                    sendCaptureAction(ScreenCaptureService.ACTION_SHOW_FLOATING)
+                }
+            } else if (CaptureState.isRunning && CaptureState.isFloatingVisible) {
+                sendCaptureAction(ScreenCaptureService.ACTION_UPDATE_FLOATING)
             }
             refreshPermissionStatus()
             refreshCapturePreview()
@@ -231,11 +247,13 @@ class MainActivity : AppCompatActivity() {
         cbIgnoreWhitespace = findViewById(R.id.cbIgnoreWhitespace)
         cbBrightTextFilter = findViewById(R.id.cbBrightTextFilter)
         cbStopOnMatch = findViewById(R.id.cbStopOnMatch)
+        cbUseFloating = findViewById(R.id.cbUseFloating)
 
         tvStatusSummary = findViewById(R.id.tvStatusSummary)
         tvNotificationStatus = findViewById(R.id.tvNotificationStatus)
         tvCaptureStatus = findViewById(R.id.tvCaptureStatus)
         tvAccessibilityStatus = findViewById(R.id.tvAccessibilityStatus)
+        tvOverlayStatus = findViewById(R.id.tvOverlayStatus)
         tvAutoScanStatus = findViewById(R.id.tvAutoScanStatus)
         tvOcrResult = findViewById(R.id.tvOcrResult)
         tvOcrText = findViewById(R.id.tvOcrText)
@@ -247,8 +265,11 @@ class MainActivity : AppCompatActivity() {
         btnRequestNotification = findViewById(R.id.btnRequestNotification)
         btnTestCapture = findViewById(R.id.btnTestCapture)
         btnOpenAccessibility = findViewById(R.id.btnOpenAccessibility)
+        btnOpenOverlaySettings = findViewById(R.id.btnOpenOverlaySettings)
         btnStartTest = findViewById(R.id.btnStartTest)
         btnStopTest = findViewById(R.id.btnStopTest)
+        btnShowFloating = findViewById(R.id.btnShowFloating)
+        btnHideFloating = findViewById(R.id.btnHideFloating)
         btnAutoScanDelayed = findViewById(R.id.btnAutoScanDelayed)
         btnAutoScanStop = findViewById(R.id.btnAutoScanStop)
         btnSwipeTest = findViewById(R.id.btnSwipeTest)
@@ -263,6 +284,7 @@ class MainActivity : AppCompatActivity() {
         cbIgnoreWhitespace.isChecked = prefs.getBoolean(KEY_IGNORE_WHITESPACE, true)
         cbBrightTextFilter.isChecked = prefs.getBoolean(KEY_BRIGHT_FILTER, false)
         cbStopOnMatch.isChecked = prefs.getBoolean(KEY_STOP_ON_MATCH, true)
+        cbUseFloating.isChecked = prefs.getBoolean(KEY_USE_FLOATING, true)
 
         val sim = prefs.getFloat(KEY_SIMILARITY_THRESHOLD, 95.0f).toDouble().coerceIn(80.0, 99.5)
         val settle = prefs.getLong(KEY_SETTLE_DELAY_MS, 900L).coerceIn(300L, 5000L)
@@ -285,6 +307,7 @@ class MainActivity : AppCompatActivity() {
             .putBoolean(KEY_IGNORE_WHITESPACE, CaptureState.ignoreWhitespace)
             .putBoolean(KEY_BRIGHT_FILTER, CaptureState.useBrightTextFilter)
             .putBoolean(KEY_STOP_ON_MATCH, CaptureState.stopOnMatch)
+            .putBoolean(KEY_USE_FLOATING, CaptureState.useFloatingOverlay)
             .putFloat(KEY_SIMILARITY_THRESHOLD, CaptureState.similarityThreshold.toFloat())
             .putLong(KEY_SETTLE_DELAY_MS, CaptureState.settleDelayMs)
             .putInt(KEY_MAX_SWIPES, CaptureState.maxSwipes)
@@ -297,6 +320,7 @@ class MainActivity : AppCompatActivity() {
         CaptureState.ignoreWhitespace = cbIgnoreWhitespace.isChecked
         CaptureState.useBrightTextFilter = cbBrightTextFilter.isChecked
         CaptureState.stopOnMatch = cbStopOnMatch.isChecked
+        CaptureState.useFloatingOverlay = cbUseFloating.isChecked
 
         val simRaw = etSimilarityThreshold.text?.toString()?.trim()?.toDoubleOrNull() ?: 95.0
         val settleRaw = etSettleDelayMs.text?.toString()?.trim()?.toLongOrNull() ?: 900L
@@ -312,6 +336,9 @@ class MainActivity : AppCompatActivity() {
     private fun setupListeners() {
         etKeyword.doAfterTextChanged {
             CaptureState.targetKeyword = it?.toString()?.trim().orEmpty()
+            if (CaptureState.isRunning && CaptureState.isFloatingVisible) {
+                sendCaptureAction(ScreenCaptureService.ACTION_UPDATE_FLOATING)
+            }
         }
 
         cbIgnoreWhitespace.setOnCheckedChangeListener { _, isChecked ->
@@ -332,6 +359,19 @@ class MainActivity : AppCompatActivity() {
             appendLog("발견 시 자동 정지: ${if (isChecked) "켜짐" else "꺼짐"}")
         }
 
+        cbUseFloating.setOnCheckedChangeListener { _, isChecked ->
+            CaptureState.useFloatingOverlay = isChecked
+            saveSettings()
+            appendLog("플로팅 버튼 자동 표시: ${if (isChecked) "켜짐" else "꺼짐"}")
+            if (CaptureState.isRunning) {
+                if (isChecked) {
+                    sendCaptureAction(ScreenCaptureService.ACTION_SHOW_FLOATING)
+                } else {
+                    sendCaptureAction(ScreenCaptureService.ACTION_HIDE_FLOATING)
+                }
+            }
+        }
+
         btnRequestNotification.setOnClickListener {
             requestNotificationPermission()
         }
@@ -345,8 +385,36 @@ class MainActivity : AppCompatActivity() {
             openAccessibilitySettings()
         }
 
+        btnOpenOverlaySettings.setOnClickListener {
+            openOverlaySettings()
+        }
+
+        btnShowFloating.setOnClickListener {
+            if (!hasOverlayPermission()) {
+                appendLog("먼저 4번 [다른 앱 위에 표시] 권한을 허용해 주세요.")
+                openOverlaySettings()
+                return@setOnClickListener
+            }
+            if (!CaptureState.isRunning) {
+                appendLog("먼저 2번 [캡처 연결] 버튼으로 화면 공유를 연결해 주세요.")
+                return@setOnClickListener
+            }
+            sendCaptureAction(ScreenCaptureService.ACTION_SHOW_FLOATING)
+        }
+
+        btnHideFloating.setOnClickListener {
+            if (CaptureState.isRunning) {
+                sendCaptureAction(ScreenCaptureService.ACTION_HIDE_FLOATING)
+            } else {
+                appendLog("표시 중인 플로팅 버튼이 없습니다.")
+            }
+        }
+
         btnStartTest.setOnClickListener {
             runStartValidation()
+            if (CaptureState.isRunning && CaptureState.isFloatingVisible) {
+                sendCaptureAction(ScreenCaptureService.ACTION_UPDATE_FLOATING)
+            }
         }
 
         btnStopTest.setOnClickListener {
@@ -431,7 +499,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun requestMediaProjectionAndStart() {
         if (CaptureState.isRunning) {
-            appendLog("화면 캡처 서비스가 이미 실행 중입니다. [3초 뒤 자동 탐색] 또는 [지금 OCR]을 눌러 보세요.")
+            appendLog("화면 캡처 서비스가 이미 실행 중입니다.")
+            if (CaptureState.useFloatingOverlay && hasOverlayPermission() && !CaptureState.isFloatingVisible) {
+                sendCaptureAction(ScreenCaptureService.ACTION_SHOW_FLOATING)
+            }
             return
         }
         try {
@@ -450,7 +521,7 @@ class MainActivity : AppCompatActivity() {
                 putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
             }
             ContextCompat.startForegroundService(this, serviceIntent)
-            appendLog("화면 캡처 권한 승인 완료! 캡처·OCR·자동 탐색 서비스를 시작합니다.")
+            appendLog("화면 캡처 권한 승인 완료! 캡처·OCR·플로팅 서비스를 시작합니다.")
         } catch (e: Exception) {
             appendLog("캡처 서비스 실행 실패: ${e.message}")
         }
@@ -458,7 +529,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun sendCaptureAction(action: String) {
         val allowsWhenStopped = action == ScreenCaptureService.ACTION_STOP ||
-            action == ScreenCaptureService.ACTION_STOP_AUTOSCAN
+            action == ScreenCaptureService.ACTION_STOP_AUTOSCAN ||
+            action == ScreenCaptureService.ACTION_HIDE_FLOATING
         if (!CaptureState.isRunning && !allowsWhenStopped) {
             appendLog("먼저 2번 [캡처 연결] 버튼으로 화면 공유 권한을 허용해 주세요.")
             return
@@ -482,6 +554,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun openOverlaySettings() {
+        pendingShowFloatingAfterPermission =
+            CaptureState.isRunning && CaptureState.useFloatingOverlay && !hasOverlayPermission()
+        try {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+            appendLog("다른 앱 위에 표시 설정을 열었습니다. '${getString(R.string.app_name)}' 허용을 켜 주세요.")
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+                appendLog("다른 앱 위에 표시 목록을 열었습니다. '${getString(R.string.app_name)}' 허용을 켜 주세요.")
+            } catch (e: Exception) {
+                pendingShowFloatingAfterPermission = false
+                appendLog("다른 앱 위에 표시 설정을 열지 못했습니다: ${e.message}")
+            }
+        }
+    }
+
     private fun runStartValidation() {
         saveSettings()
         val keyword = CaptureState.targetKeyword
@@ -495,6 +588,7 @@ class MainActivity : AppCompatActivity() {
         if (!hasNotificationPermission()) missing.add("알림")
         if (!CaptureState.isRunning) missing.add("화면 캡처 연결")
         if (!MapAccessibilityService.isConnected()) missing.add("접근성 연결")
+        if (!hasOverlayPermission()) missing.add("다른 앱 위에 표시")
 
         if (missing.isNotEmpty()) {
             val missingText = missing.joinToString(", ")
@@ -504,9 +598,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         isSimulating = true
-        tvStatusSummary.text = getString(R.string.status_step4_ready, keyword)
+        tvStatusSummary.text = getString(R.string.status_step5_ready, keyword)
         appendLog(
-            "4단계 준비 완료: '$keyword' (유사도 ${CaptureState.similarityThreshold}%, 대기 ${CaptureState.settleDelayMs}ms, 최대 ${CaptureState.maxSwipes}회/${CaptureState.maxRows}행)"
+            "5단계 준비 완료: '$keyword' (유사도 ${CaptureState.similarityThreshold}%, 대기 ${CaptureState.settleDelayMs}ms, 최대 ${CaptureState.maxSwipes}회/${CaptureState.maxRows}행)"
         )
     }
 
@@ -515,6 +609,7 @@ class MainActivity : AppCompatActivity() {
         val captureRunning = CaptureState.isRunning
         val accSettingOn = isAccessibilityServiceEnabled()
         val accBound = MapAccessibilityService.isConnected()
+        val overlayOk = hasOverlayPermission()
 
         val okColor = ContextCompat.getColor(this, R.color.status_ok)
         val warnColor = ContextCompat.getColor(this, R.color.status_warn)
@@ -540,8 +635,15 @@ class MainActivity : AppCompatActivity() {
         }
         tvAccessibilityStatus.setTextColor(if (accBound) okColor else warnColor)
 
+        tvOverlayStatus.text = if (overlayOk) {
+            getString(R.string.perm_granted)
+        } else {
+            getString(R.string.perm_denied)
+        }
+        tvOverlayStatus.setTextColor(if (overlayOk) okColor else warnColor)
+
         if (!isSimulating) {
-            tvStatusSummary.text = if (notifOk && captureRunning && accBound) {
+            tvStatusSummary.text = if (notifOk && captureRunning && accBound && overlayOk) {
                 getString(R.string.status_all_ready)
             } else {
                 getString(R.string.status_idle)
@@ -638,6 +740,10 @@ class MainActivity : AppCompatActivity() {
         } else {
             true
         }
+    }
+
+    private fun hasOverlayPermission(): Boolean {
+        return Settings.canDrawOverlays(this)
     }
 
     private fun isAccessibilityServiceEnabled(): Boolean {
